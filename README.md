@@ -67,23 +67,21 @@ The default AppWorld configuration is `exp_scripts/configs/serve-appworld-qwen35
 | Sampling | temperature 1.0, top-p 1.0 |
 | Checkpoints | adapter only (`reef-checkpoint-adapter-only: true`); the warmup40 variant keeps full checkpoints so a run can resume |
 
-## Host prerequisites
-
-| Path or item | Set by | Role |
-|---|---|---|
-| `/home/yanan/reef-sao/models/qwen35-4b-851bf6e8-eosfix` | config `model-path` | model, mounted at `/root/models` |
-| `/home/yanan/reef-sao/data` | `start_stack.sh` | mounted at `/root/data` |
-| `/home/yanan/appworld-root` | `APPWORLD_ROOT` | local (not NFS) AppWorld root for training: `data/` and `.cache/tests/`. Create it with `appworld/setup_appworld_root.sh <root> [<existing root>]`: without `.cache/tests/` every AppWorld server refuses to start |
-| `/home/yanan/agents/gitlab/tail/appworld/.venv` | `APPWORLD_VENV` | the installed AppWorld (upstream main `42b5bcf`, the version of every earlier run); provides `appworld serve environment` and the app descriptions of the prompt |
-| `exp_scripts/.venv-driver` | `scripts/setup_driver_venv.sh` | Python 3.11 for the host drivers and the checkpoint copier (transformers 5.5.4; build once per host) |
-| image `reef:sao-76fb540e` | `IMAGE` | stack image, ID `sha256:b2dc456e…`. Build it with `scripts/build_image_head.sh`, or copy it: `docker save reef:sao-76fb540e \| ssh -o Compression=no <host> docker load` |
-| docker with `--runtime nvidia` | `DOCKER_RUNTIME=nvidia` | needed on .16 and .29 |
-
 ## Run AppWorld
+
+Setup, once per host:
 
 ```bash
 cd exp_scripts
-bash scripts/setup_driver_venv.sh                          # once per host: builds .venv-driver
+bash scripts/setup_driver_venv.sh                                         # .venv-driver: Python 3.11 for the host drivers and the checkpoint copier
+bash appworld/setup_appworld_root.sh /home/yanan/appworld-root            # AppWorld data + .cache/tests, on a local (not NFS) disk
+docker save reef:sao-76fb540e | ssh -o Compression=no <host> docker load  # the stack image; or build it with scripts/build_image_head.sh
+```
+
+
+Train:
+
+```bash
 LAYOUT=tp2 bash appworld/launch_16_qwen35_2gpu.sh smoke    # batch 4, 12 steps: 10 critic-only warm-up + 2 actor steps
 LAYOUT=tp2 bash appworld/launch_16_qwen35_2gpu.sh formal   # batch 15, 10 epochs of train90 = 60 steps
 ```

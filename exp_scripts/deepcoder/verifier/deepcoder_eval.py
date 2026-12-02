@@ -2,9 +2,10 @@
 
 Source: cookbooks/deepcoder/deepcoder_eval.py of our rllm repository, commit ce22f908. The scoring body is
 unchanged: RewardCodeFn(RewardConfig()) on the row and episode.artifacts["answer"]. Removed: the rllm types.
-``@rllm.evaluator`` only registered the function, ``EvalOutput`` / ``Signal`` are replaced by a dataclass with
-the same fields, and a ``Task`` argument (the eval Runner's shape) is not accepted: the SAO driver passes the raw
-row dict, which was the training path of the source.
+``@rllm.evaluator`` wrapped the function in rllm.eval.rollout_decorator.EvaluatorFn (``evaluate`` and
+``__call__`` delegate to it; an EvalOutput passes through unchanged), reproduced below as ``_EvaluatorFn``;
+``EvalOutput`` / ``Signal`` are replaced by a dataclass with the same fields; and a ``Task`` argument (the eval
+Runner's shape) is not accepted: the SAO driver passes the raw row dict, which was the training path of the source.
 """
 
 from __future__ import annotations
@@ -22,6 +23,22 @@ class EvalOutput:
     metadata: dict = field(default_factory=dict)
 
 
+class _EvaluatorFn:
+    """rllm.eval.rollout_decorator.EvaluatorFn for a function that returns an EvalOutput."""
+
+    def __init__(self, fn) -> None:
+        self._fn = fn
+
+    def evaluate(self, task: dict, episode) -> EvalOutput:
+        result = self._fn(task, episode)
+        if not isinstance(result, EvalOutput):
+            raise TypeError(f"{self._fn.__name__} returned {type(result).__name__}, expected EvalOutput")
+        return result
+
+    def __call__(self, task: dict, episode) -> EvalOutput:
+        return self.evaluate(task, episode)
+
+
 def _task_info(task: dict) -> dict:
     """The training path of the source: the raw row dict is the task info."""
     if not isinstance(task, dict) and task is not None:
@@ -29,6 +46,7 @@ def _task_info(task: dict) -> dict:
     return task or {}
 
 
+@_EvaluatorFn
 def deepcoder_evaluator(task: dict, episode) -> EvalOutput:
     from .code_reward import RewardCodeFn
     from .reward_types import RewardConfig

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Create exp_scripts/.venv-driver: the host-side Python of the AppWorld and math drivers and of the
+# Create exp_scripts/.venv-driver: the host-side Python of the AppWorld, math and DeepCoder drivers and of the
 # checkpoint copier. Packages: requirements-driver.txt, pinned to the versions of the venv every earlier run
 # used (finqa/venv_constraints.txt is applied as constraints). Reef's own modules come from this repository.
 #
@@ -18,4 +18,10 @@ from reef.core.records_types import AgentRecord
 from reef.train.processors.common import make_multi_turn_policy_trajectory
 from appworld_react.episode import run_episode
 print('driver imports OK, transformers', transformers.__version__)")
+# DeepCoder: the vendored verifier and the packages of its graded programs and of the data setup.
+(cd "$HERE/deepcoder" && PYTHONPATH="$HERE/deepcoder" "$VENV/bin/python" -c "
+import numpy, pandas, pyarrow, datasets
+from verifier.compatible_grader import ForkserverEvaluator, _timed_out
+from verifier.prompts import SYSTEM_PROMPT
+print('deepcoder imports OK, pyarrow', pyarrow.__version__, 'datasets', datasets.__version__)")
 echo "ready: $VENV"

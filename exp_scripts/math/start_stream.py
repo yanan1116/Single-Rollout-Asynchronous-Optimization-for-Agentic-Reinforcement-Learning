@@ -1,7 +1,10 @@
-"""Math driver, MODE=async: wait until Reef's inference engine answers, then run the upstream streaming driver.
+"""Math and DeepCoder driver, MODE=async: wait until Reef's inference engine answers, then run a streaming driver.
 
-The streaming driver is recipes/sao/examples/imo_answerbench/stream.py, unmodified, executed here with runpy on
-the host (math/launch.sh). Three additions wrap it, all through the ReefClient class that stream.py imports:
+The streaming driver is SAO_STREAM, executed here with runpy on the host (math/launch.sh). Its default is the
+upstream recipes/sao/examples/imo_answerbench/stream.py, unmodified (math); deepcoder/launch.sh sets
+deepcoder/stream.py (upstream's driver with the DeepCoder prompt and grader). SAO_SCENARIO (default sao-smoke,
+upstream's) must name the stream's own SCENARIO; the wrapper checks it before it starts. Three additions wrap the
+stream, all through the ReefClient class that stream.py imports:
 
 1. Thinking off. Qwen3.5's chat template thinks by default; every inference request gets
    chat_template_kwargs {"enable_thinking": false}, as the AppWorld driver's --no_think and math/eval_math.py.
@@ -31,9 +34,10 @@ from reef_client import ReefClient, ReefClientError
 
 SERVICE_URL = "http://127.0.0.1:8900"  # stream.py's constants
 TOKEN = "reef-local"
-SCENARIO = "sao-smoke"
+SCENARIO = os.environ.get("SAO_SCENARIO", "sao-smoke")
 READY_TIMEOUT_S = 3600
-STREAM = Path(__file__).resolve().parents[2] / "recipes" / "sao" / "examples" / "imo_answerbench" / "stream.py"
+UPSTREAM_STREAM = Path(__file__).resolve().parents[2] / "recipes" / "sao" / "examples" / "imo_answerbench" / "stream.py"
+STREAM = Path(os.environ.get("SAO_STREAM") or UPSTREAM_STREAM).resolve()
 BINDING_RETRY_S = 900
 BINDING_RETRY_PAUSE_S = 5
 REFUSED_BINDING = "the engine refused the selected binding"
@@ -79,14 +83,19 @@ def load_stream() -> dict:
     """stream.py's globals (its functions and constants), without running its main()."""
     if not STREAM.is_file():
         raise SystemExit(f"start_stream: {STREAM} not found")
-    sys.path.insert(0, str(STREAM.parent))  # stream.py imports harness.grader from its own directory
-    return runpy.run_path(str(STREAM), run_name="stream")
+    sys.path.insert(0, str(STREAM.parent))  # stream.py imports its grader from its own directory
+    stream = runpy.run_path(str(STREAM), run_name="stream")
+    if stream["SCENARIO"] != SCENARIO:
+        raise SystemExit(f"start_stream: {STREAM} reports to scenario {stream['SCENARIO']!r}, "
+                         f"SAO_SCENARIO is {SCENARIO!r}")
+    return stream
 
 
 if __name__ == "__main__":
     if not os.environ.get("SAO_PROGRESS_FILE"):
         raise SystemExit("start_stream: SAO_PROGRESS_FILE is not set; stream.py would not pace generation")
+    load_stream()  # the scenario check; the run below executes the file again as __main__
+    print(f"start_stream: stream {STREAM}, scenario {SCENARIO}", flush=True)
     wait_for_engine()
-    sys.path.insert(0, str(STREAM.parent))
     sys.argv = [str(STREAM)]
     runpy.run_path(str(STREAM), run_name="__main__")

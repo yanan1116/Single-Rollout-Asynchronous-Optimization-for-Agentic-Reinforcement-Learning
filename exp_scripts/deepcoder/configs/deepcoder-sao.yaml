@@ -1,0 +1,164 @@
+# SAO on DeepCoder: the 24,287-problem train split of agentica-org/DeepCoder-Preview-Dataset (primeintellect, taco,
+# lcbv5), one rollout per problem, reward 1 only if every hidden test passes (the rLLM verifier, deepcoder/verifier/);
+# the 687-problem test split (codeforces, lcbv5) is held out. Qwen3.5-4B, thinking off, LoRA r32, 2x RTX 6000 Ada
+# 48 GB. Started by deepcoder/launch.sh (= math/launch.sh with BENCH=deepcoder) through scripts/start_stack.sh.
+#
+# This is math/configs/math-sao.yaml with only the sequence window changed; topology (GPU 0 trains actor and
+# critic, GPU 1 serves), LoRA, batch 64, critic warm-up 10, max-staleness 18 and the SAO objective are the same, so
+# the same file serves MODE=async and MODE=sync. The window:
+#   - generated tokens 12,288 per rollout (rollout-max-response-len; the drivers' SAO_MAX_TOKENS), the value of the
+#     2026-09 SAO DeepCoder run (Qwen3-4B-Instruct-2507, our Reef fork);
+#   - the longest prompt is 6,421 tokens (system prompt + problem, Qwen3.5 chat template, thinking off; measured
+#     2026-12-02 over all 24,287 train rows: mean 761, p99 1,607, p99.9 2,167, 42 rows over 2,048, 2 over 4,096;
+#     test max 2,001), so context-length, rollout-max-context-len and seq-length are 18,944 (>= 6,421 + 12,288);
+#   - max-tokens-per-gpu stays 16,384 (math's value): the trainer packs micro-batches up to 16,384 tokens, and a
+#     single longer sample (possible only for prompts over 4,096 tokens with a near-full response) gets a
+#     micro-batch of its own (slime dp_schedule). The AppWorld 2gpu layout (one training GPU, as here) caps samples
+#     at 16,384 tokens after a ~26k-token sample ran out of memory (README); 16,385-18,709 tokens is untested.
+# Inference options are math's. The 2026-09 run also set max-running-requests 16 and chunked-prefill-size 4096
+# (upstream serve-30b.yaml) after SGLang's 300 s scheduler watchdog fired during a LoRA publication with 128
+# requests running; they are not set here. This config has watchdog-timeout 1800 and max-loaded-loras 3, as math.
+schema-version: 2
+reef:
+  host: 0.0.0.0                        # STACK_NETWORK=private: Reef is reached through the published port
+  port: 8900
+  token: reef-local
+  run-dir: /var/lib/reef/stack
+  ready-timeout: 3600
+
+inference:
+  model-path: /root/models/qwen35-4b-851bf6e8-eosfix
+  num-gpus: "1"
+  tensor-parallel-size: "1"
+  timeout-s: 7200
+  retry-timeout-s: 7200
+  retry-max-s: 60
+  options:
+    router-port: "30000"
+    context-length: "18944"
+    disable-radix-cache: true          # upstream serve-30b: "Required by Reef's SGLang inference backend (#432)"
+    incremental-streaming-output: true
+    mem-fraction-static: "0.7"
+    watchdog-timeout: "1800"
+  handler-factory: reef.inference.sglang.chat.SGLangInferenceHandler
+  handler-config:
+    # Thinking is off per request (the drivers send chat_template_kwargs {"enable_thinking": false}); Reef would
+    # otherwise sniff the template's open <think> and file every reply under reasoning_content.
+    force_reasoning: false
+
+recipe:
+  implementation: recipes.sao.recipe:SAORecipe
+  config:
+    batch-size: 64                     # MUST equal training.config.global_batch_size and SAO_BATCH
+    max-staleness: 18
+    checkpoint-every-n-versions: 1
+
+training:
+  backend: slime
+  colocate: false
+  ready-timeout: 1800
+  timeout-s: 14400
+  config:
+    checkpoint_dir: /var/lib/reef/checkpoints
+    global_batch_size: 64
+  options:
+    megatron-to-hf-mode: "bridge"
+    hf-checkpoint: "${inference.model-path}"
+    load: "${training.config.checkpoint_dir}/megatron"
+    save: "${training.config.checkpoint_dir}/megatron"
+    save-interval: "100"
+    save-hf: "${training.config.checkpoint_dir}/hf/{rollout_id}"
+    num-rollout: "100000000"
+    rollout-batch-size: "${training.config.global_batch_size}"
+    global-batch-size: "${training.config.global_batch_size}"
+    micro-batch-size: "1"
+
+    # --- topology: actor + critic on GPU 0, SGLang on GPU 1 ---
+    actor-num-nodes: "1"
+    actor-num-gpus-per-node: "1"
+    num-gpus-per-node: "2"
+    tensor-model-parallel-size: "1"
+    pipeline-model-parallel-size: "1"
+
+    # --- Qwen3.5 hybrid architecture (the AppWorld configs' flags) ---
+    disable-bias-linear: true
+    qk-layernorm: true
+    group-query-attention: true
+    normalization: "RMSNorm"
+    position-embedding-type: "rope"
+    swiglu: true
+    padded-vocab-size: "248320"
+    rotary-base: "10000000"
+    spec:
+      - slime_plugins.models.qwen3_5
+      - get_qwen3_5_spec
+    use-gated-attention: true
+    attention-output-gate: true
+    apply-layernorm-1p: true
+    rotary-percent: "0.25"
+    attention-backend: "auto"          # FlashAttention-2 with STACK_TE_FA2_SM89_HDIM256=1
+
+    # --- LoRA ---
+    megatron-lora-rank: "32"
+    megatron-lora-alpha: "32"
+    megatron-lora-dropout: "0"
+    megatron-lora-target-modules:
+      - linear_qkv
+      - linear_proj
+      - linear_fc1
+      - linear_fc2
+    max-loaded-loras: "3"              # one slot per scenario plus one for the version being published
+    check-lora-weight-equal: true
+    verify-lora-base-weights: true
+
+    # --- sequence window: 12288 generated tokens (the drivers' SAO_MAX_TOKENS) + the longest prompt (6421) ---
+    seq-length: "18944"
+    rollout-max-response-len: "12288"
+    rollout-max-context-len: "18944"   # = context-length
+    recompute-granularity: "full"
+    recompute-method: "uniform"
+    recompute-num-layers: "1"
+    log-probs-chunk-size: "1024"
+    use-dynamic-batch-size: true
+    max-tokens-per-gpu: "16384"
+    rollout-health-check-timeout: "1200"
+    reef-checkpoint-max-storage: "400GB"
+    reef-checkpoint-adapter-only: true
+    attention-dropout: "0.0"
+    hidden-dropout: "0.0"
+    attention-softmax-in-fp32: true
+    accumulate-allreduce-grads-in-fp32: true
+
+    # --- objective: SAO, the paper's settings (arXiv:2607.07508, Section 4.1); LoRA rates 10x the full-parameter
+    #     rates, keeping the paper's 5:1 critic ratio (the AppWorld configs' values) ---
+    optimizer: "adam"
+    lr: "1e-5"
+    lr-decay-style: "constant"
+    loss-type: "policy_loss"
+    use-rollout-logprobs: true
+    use-critic: true
+    eps-clip: "0.3"
+    eps-clip-high: "5.0"
+    critic-steps-per-actor: "2"
+    critic-lr: "5e-5"
+    num-critic-only-steps: "10"
+    sao-length-adaptive-lambda: true
+    sao-lambda-alpha: "1.5"
+    gamma: "1.0"
+    lambd: "1.0"
+    entropy-coef: "0.0"
+    n-samples-per-prompt: "1"
+    rollout-temperature: "1.0"         # = the drivers' sampling temperature (DIS compares against these log-probs)
+
+storage:
+  artifact-repository: /var/lib/reef/artifacts.git
+  artifact-work-dir: /var/lib/reef/artifact-work
+  artifact-cache-dir: /var/lib/reef/artifact-cache
+  agent-record-dir: /var/lib/reef/agent-record
+
+observability:
+  wandb:
+    enabled: false
+    project: sao-deepcoder
+    mode: offline
+    directory: /var/lib/reef/wandb

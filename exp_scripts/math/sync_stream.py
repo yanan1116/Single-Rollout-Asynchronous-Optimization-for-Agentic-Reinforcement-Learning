@@ -1,4 +1,4 @@
-"""Math driver, MODE=sync: every batch is generated on one weight version, then trained.
+"""Math and DeepCoder driver, MODE=sync: every batch is generated on one weight version, then trained.
 
 MODE=async (start_stream.py) runs the upstream streaming driver, which keeps SAO_IN_FLIGHT requests open and lets
 generation run ahead of training by up to SAO_AHEAD batches. This driver instead does, for step k:
@@ -17,7 +17,9 @@ check stops the run.
 Everything else is the async mode's code, so the two modes differ only in this loop: the problem order
 (problem_order with SAO_SEED), the request (one_rollout: prompt, temperature 1.0, SAO_MAX_TOKENS), the grader, the
 report and the records file all come from stream.py itself, loaded with runpy and not run. start_stream.py adds the
-engine wait, thinking off and the retry of refused bindings. The Reef config is the same file in both modes.
+engine wait, thinking off and the retry of refused bindings, and picks the stream file (SAO_STREAM: upstream's
+imo_answerbench/stream.py for math, deepcoder/stream.py for DeepCoder). The Reef config is the same file in both
+modes.
 """
 
 from __future__ import annotations

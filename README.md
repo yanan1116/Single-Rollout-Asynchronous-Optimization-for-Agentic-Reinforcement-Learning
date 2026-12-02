@@ -4,12 +4,12 @@ A self-contained reproduction of Single-Rollout Asynchronous Optimization (SAO, 
 
 The SAO paper trains Qwen3-30B-A3B after a tool-integrated-reasoning SFT, with Python tools, full-parameter updates, a 128k window, 128 rollouts per step and about 1,000 steps. This repository is for low-resource reproduction and investigation: trains Qwen3.5-4B with LoRA on two 48 GB GPUs with a 32k window. The critic warm-up and the SAO objective settings are the paper's.
 
-This repo employs  benchmarks: 
-- AppWorld (https://appworld.dev/appworld/) (multi-turn `react_code` agent tasks); 
-- math reasoning: train split of DeepMath, and evaluation split of on AIME 2024 and 2025
-- DeepCoder 
+This repo employs three benchmarks: 
+- **agentic tasks**: [AppWorld](https://appworld.dev/appworld/), multi-turn `react_code` agent tasks: the model writes Python that calls the APIs of 9 simulated apps, for at most 50 tool calls per task. Reward is the fraction of the task's hidden unit tests that pass; a task counts as solved (TGC) only if all pass. Train on AppWorld's train split: 90 tasks (30 scenarios of 3 task variants each). 
+- **math reasoning**: single-turn problems with an integer final answer, graded by strict answer match (reward 1 or 0). Train on 4,000 problems sampled (seed 0) from [DeepMath-103K](https://huggingface.co/datasets/zwhe99/DeepMath-103K) (103,022 problems, decontaminated against AIME by its authors). Filter: an integer answer of at least 2 (22,654 problems), difficulty 5 to 8 (17,169), and no problem that repeats an AIME 2024/2025 problem; the 4,000 are a random sample of what remains. Evaluate on the 60 AIME problems of 2024 (30, [AI-MO/aimo-validation-aime](https://huggingface.co/datasets/AI-MO/aimo-validation-aime)) and 2025 (30, [MathArena/aime_2025](https://huggingface.co/datasets/MathArena/aime_2025)), never trained on. `exp_scripts/math/prepare_data.py` builds both files;
+- **code generation**: DeepCoder ([agentica-org/DeepCoder-Preview-Dataset](https://huggingface.co/datasets/agentica-org/DeepCoder-Preview-Dataset)), single-turn competitive programming graded by running each problem's hidden tests (reward 1 only if all pass). Train on the 24,287-problem train split (PrimeIntellect, TACO, LiveCodeBench v5); evaluate on the held-out 687-problem test split (Codeforces, LiveCodeBench v5). Porting in progress.
 
-Both benchmarks have a switch between synchronous and asynchronous training, so the two modes can be compared with everything else equal.
+All benchmarks have a switch between synchronous and asynchronous training, so the two modes can be compared with everything else equal.
 
 Status: migrated, testing in progress. See [Status and known gaps](#status-and-known-gaps), originally forked from [Reef](https://github.com/Human-Agent-Society/reef)
 

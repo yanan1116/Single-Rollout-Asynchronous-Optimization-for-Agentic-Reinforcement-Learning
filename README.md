@@ -1,10 +1,13 @@
-# sao-appworld
+# Single-Rollout Asynchronous Optimization for Agentic Reinforcement Learning
 
 A self-contained reproduction of Single-Rollout Asynchronous Optimization (SAO, [arXiv:2607.07508](https://arxiv.org/abs/2607.07508)). 
 
 The SAO paper trains Qwen3-30B-A3B after a tool-integrated-reasoning SFT, with Python tools, full-parameter updates, a 128k window, 128 rollouts per step and about 1,000 steps. This repository is for low-resource reproduction and investigation: trains Qwen3.5-4B with LoRA on two 48 GB GPUs with a 32k window. The critic warm-up and the SAO objective settings are the paper's.
 
-This repo employs two benchmarks: AppWorld (https://appworld.dev/appworld/) (multi-turn `react_code` agent tasks) and math reasoning: train split of DeepMath, and evaluation split of on AIME 2024 and 2025.
+This repo employs  benchmarks: 
+- AppWorld (https://appworld.dev/appworld/) (multi-turn `react_code` agent tasks); 
+- math reasoning: train split of DeepMath, and evaluation split of on AIME 2024 and 2025
+- DeepCoder 
 
 Both benchmarks have a switch between synchronous and asynchronous training, so the two modes can be compared with everything else equal.
 

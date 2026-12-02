@@ -1,0 +1,10 @@
+# Host-side Python for the AppWorld/math drivers and the checkpoint copier (deepcoder/sidecar.py).
+# The drivers import Reef's record and trajectory code from this repository (reef/), reef_client from
+# vendor/ and tomli_w from .reef-deps/; the only third-party need is the tokenizer that counts prompt tokens.
+# Versions are those of the venv every earlier run used (finqa/venv_constraints.txt, applied as constraints).
+transformers==5.5.4
+tokenizers==0.22.2
+jinja2==3.1.6
+huggingface-hub==1.28.0
+safetensors==0.8.0
+numpy==2.4.6

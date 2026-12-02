@@ -1,0 +1,161 @@
+# SAO on math: DeepMath training problems, AIME 2024 + 2025 test (math/eval_math.py). Qwen3.5-4B, thinking off,
+# LoRA r32, 2x RTX 6000 Ada 48 GB. Started by math/launch.sh through scripts/start_stack.sh, like the AppWorld runs.
+#
+# Topology: GPU 0 trains (actor and critic, Slime offloads whichever is idle), GPU 1 serves (one SGLang engine,
+# TP1). Training and serving never share a GPU, so the same config serves both driver modes of launch.sh:
+#   MODE=async  the upstream streaming driver (recipes/sao/examples/imo_answerbench/stream.py): generation runs
+#               ahead of training by at most SAO_AHEAD batches; Reef admits samples up to max-staleness versions old.
+#   MODE=sync   math/sync_stream.py: every batch is generated on one weight version, then trained.
+# A colocated layout (the AppWorld tp2 configs) would allow only the synchronous mode.
+#
+# Values: the earlier math runs (Reef main, 2026-11-28/29: batch 64, window 6144 + prompt, LoRA rates 10x the
+# paper's full-parameter rates) with the settings this stack needs:
+#   - critic warm-up 10 critic-only steps, the paper's and upstream's value (the earlier runs had 0: on that Reef
+#     main the first actor update after a warm-up wrote NaN into the adapter; this stack's trainer is persistent);
+#   - attention "auto" with the TE FA2 patch (STACK_TE_FA2_SM89_HDIM256=1) and fp32 softmax, as the AppWorld
+#     configs (the earlier runs used the unfused backend in bf16 for memory);
+#   - max-staleness 2 = the earlier runs' max_artifact_lag 2.
+schema-version: 2
+reef:
+  host: 0.0.0.0                        # STACK_NETWORK=private: Reef is reached through the published port
+  port: 8900
+  token: reef-local
+  run-dir: /var/lib/reef/stack
+  ready-timeout: 3600
+
+inference:
+  model-path: /root/models/qwen35-4b-851bf6e8-eosfix
+  num-gpus: "1"
+  tensor-parallel-size: "1"
+  timeout-s: 7200
+  retry-timeout-s: 7200
+  retry-max-s: 60
+  options:
+    router-port: "30000"
+    context-length: "8192"
+    disable-radix-cache: true          # upstream serve-30b: "Required by Reef's SGLang inference backend (#432)"
+    incremental-streaming-output: true
+    mem-fraction-static: "0.7"
+    watchdog-timeout: "1800"
+  handler-factory: reef.inference.sglang.chat.SGLangInferenceHandler
+  handler-config:
+    # Thinking is off per request (the drivers send chat_template_kwargs {"enable_thinking": false}); Reef would
+    # otherwise sniff the template's open <think> and file every reply under reasoning_content.
+    force_reasoning: false
+
+recipe:
+  implementation: recipes.sao.recipe:SAORecipe
+  config:
+    batch-size: 64                     # MUST equal training.config.global_batch_size and SAO_BATCH
+    max-staleness: 2
+    checkpoint-every-n-versions: 1
+
+training:
+  backend: slime
+  colocate: false
+  ready-timeout: 1800
+  timeout-s: 14400
+  config:
+    checkpoint_dir: /var/lib/reef/checkpoints
+    global_batch_size: 64
+  options:
+    megatron-to-hf-mode: "bridge"
+    hf-checkpoint: "${inference.model-path}"
+    load: "${training.config.checkpoint_dir}/megatron"
+    save: "${training.config.checkpoint_dir}/megatron"
+    save-interval: "100"
+    save-hf: "${training.config.checkpoint_dir}/hf/{rollout_id}"
+    num-rollout: "100000000"
+    rollout-batch-size: "${training.config.global_batch_size}"
+    global-batch-size: "${training.config.global_batch_size}"
+    micro-batch-size: "1"
+
+    # --- topology: actor + critic on GPU 0, SGLang on GPU 1 ---
+    actor-num-nodes: "1"
+    actor-num-gpus-per-node: "1"
+    num-gpus-per-node: "2"
+    tensor-model-parallel-size: "1"
+    pipeline-model-parallel-size: "1"
+
+    # --- Qwen3.5 hybrid architecture (the AppWorld configs' flags) ---
+    disable-bias-linear: true
+    qk-layernorm: true
+    group-query-attention: true
+    normalization: "RMSNorm"
+    position-embedding-type: "rope"
+    swiglu: true
+    padded-vocab-size: "248320"
+    rotary-base: "10000000"
+    spec:
+      - slime_plugins.models.qwen3_5
+      - get_qwen3_5_spec
+    use-gated-attention: true
+    attention-output-gate: true
+    apply-layernorm-1p: true
+    rotary-percent: "0.25"
+    attention-backend: "auto"          # FlashAttention-2 with STACK_TE_FA2_SM89_HDIM256=1
+
+    # --- LoRA ---
+    megatron-lora-rank: "32"
+    megatron-lora-alpha: "32"
+    megatron-lora-dropout: "0"
+    megatron-lora-target-modules:
+      - linear_qkv
+      - linear_proj
+      - linear_fc1
+      - linear_fc2
+    max-loaded-loras: "3"              # one slot per scenario plus one for the version being published
+    check-lora-weight-equal: true
+    verify-lora-base-weights: true
+
+    # --- sequence window: 6144 generated tokens (the drivers' SAO_MAX_TOKENS) + the longest prompt (1313) ---
+    seq-length: "7680"
+    rollout-max-response-len: "6144"
+    rollout-max-context-len: "8192"    # = context-length
+    recompute-granularity: "full"
+    recompute-method: "uniform"
+    recompute-num-layers: "1"
+    log-probs-chunk-size: "1024"
+    use-dynamic-batch-size: true
+    max-tokens-per-gpu: "16384"
+    rollout-health-check-timeout: "1200"
+    reef-checkpoint-max-storage: "400GB"
+    reef-checkpoint-adapter-only: true
+    attention-dropout: "0.0"
+    hidden-dropout: "0.0"
+    attention-softmax-in-fp32: true
+    accumulate-allreduce-grads-in-fp32: true
+
+    # --- objective: SAO, the paper's settings (arXiv:2607.07508, Section 4.1); LoRA rates 10x the full-parameter
+    #     rates, keeping the paper's 5:1 critic ratio (the AppWorld configs' values) ---
+    optimizer: "adam"
+    lr: "1e-5"
+    lr-decay-style: "constant"
+    loss-type: "policy_loss"
+    use-rollout-logprobs: true
+    use-critic: true
+    eps-clip: "0.3"
+    eps-clip-high: "5.0"
+    critic-steps-per-actor: "2"
+    critic-lr: "5e-5"
+    num-critic-only-steps: "10"
+    sao-length-adaptive-lambda: true
+    sao-lambda-alpha: "1.5"
+    gamma: "1.0"
+    lambd: "1.0"
+    entropy-coef: "0.0"
+    n-samples-per-prompt: "1"
+    rollout-temperature: "1.0"         # = the drivers' sampling temperature (DIS compares against these log-probs)
+
+storage:
+  artifact-repository: /var/lib/reef/artifacts.git
+  artifact-work-dir: /var/lib/reef/artifact-work
+  artifact-cache-dir: /var/lib/reef/artifact-cache
+  agent-record-dir: /var/lib/reef/agent-record
+
+observability:
+  wandb:
+    enabled: false
+    project: sao-math
+    mode: offline
+    directory: /var/lib/reef/wandb

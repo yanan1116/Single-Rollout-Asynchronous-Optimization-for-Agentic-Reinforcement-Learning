@@ -1,0 +1,10 @@
+# Runtime inputs and outputs live next to the scripts but are not versioned.
+/data/
+/results/
+__pycache__/
+*.pyc
+# FinQA: judge credentials (mode 600) and the local Python env are never versioned.
+.judge_creds
+.venv-finqa/
+.venv-driver/
+.venv-eval/

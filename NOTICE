@@ -1,0 +1,18 @@
+sao-appworld
+
+This repository is derived from Reef (https://github.com/Human-Agent-Society/reef),
+licensed under the Apache License, Version 2.0 (see LICENSE). The original
+copyright notices in the source files are kept.
+
+Base: Reef commit bdb81e864a573f8b0db5af438797cb6214d68558 (2026-10-09) with
+35 further commits up to db40dcf25a5606928fc2ea6ba7336ed2d43e91fa (2026-10-27).
+third_party/reef-client: reef-client commit b7bfd4eefac22a7b0ea1be38f7ed998d174d27ac.
+
+Changes made in this repository (2026-12-01):
+- Removed every recipe except recipes/sao (basic, beta, gepa, meta_harness,
+  openclawrl, sdft, sdpo, skillclaw, tttd), with their tests, documentation
+  pages and tutorials.
+- Removed the TTT-Discover image target from docker/Dockerfile.reef and the
+  openclawrl lint exception from pyproject.toml.
+- Replaced the experiment scripts with the AppWorld and math SAO lines.
+- Replaced README.md; removed README.zh.md and README.i18n.yaml.

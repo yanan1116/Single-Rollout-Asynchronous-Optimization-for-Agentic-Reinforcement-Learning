@@ -51,8 +51,9 @@ def wait_for_weights(stream: dict, step: int) -> str | None:
     """
     deadline = time.time() + TRAIN_TIMEOUT_S
     while True:
-        rows = stream["releases"]() or []  # oldest first
-        training = [row for row in rows if row.get("operation") == "training"]
+        rows = stream["releases"]() or []  # this Reef lists the newest first; order by time, not by position
+        training = sorted((row for row in rows if row.get("operation") == "training"),
+                          key=lambda row: float(row["recorded_at"]))
         if len(training) > step:
             raise SystemExit(f"sync_stream: {len(training)} training steps committed before batch {step} was generated")
         if step == 0 and rows:

@@ -67,7 +67,7 @@ mkdir -p "$RUN_DIR/state" "$RUN_DIR/kept" "$RUN_DIR/records"
 # The run's config: the repository file with BATCH as both batch sizes. state/ is mounted at /var/lib/reef.
 sed -e "s/^    batch-size: [0-9]*/    batch-size: $BATCH/" -e "s/^    global_batch_size: [0-9]*/    global_batch_size: $BATCH/" \
   "$HERE/configs/math-sao.yaml" > "$RUN_DIR/state/serve.yaml"
-[ "$(grep -cE "^    (batch-size|global_batch_size): $BATCH\$" "$RUN_DIR/state/serve.yaml")" = 2 ] \
+[ "$(grep -cE "^    (batch-size|global_batch_size): $BATCH( |\$)" "$RUN_DIR/state/serve.yaml")" = 2 ] \
   || { echo "could not set the batch size in serve.yaml" >&2; exit 1; }
 cp "$RUN_DIR/state/serve.yaml" "$RUN_DIR/serve.yaml"
 STREAM="$REPRO/../recipes/sao/examples/imo_answerbench/stream.py"

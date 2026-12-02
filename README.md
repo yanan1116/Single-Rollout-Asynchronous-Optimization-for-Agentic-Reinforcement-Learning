@@ -1,10 +1,14 @@
 # sao-appworld
 
-A self-contained reproduction of Single-Rollout Asynchronous Optimization (SAO, [arXiv:2607.07508](https://arxiv.org/abs/2607.07508)). The first benchmark is AppWorld (multi-turn `react_code` agent tasks). The second is math reasoning: DeepMath training problems, evaluated on AIME 2024 and 2025.
+A self-contained reproduction of Single-Rollout Asynchronous Optimization (SAO, [arXiv:2607.07508](https://arxiv.org/abs/2607.07508)). 
 
-The repository is a frozen fork of the Reef training stack. It keeps only the SAO algorithm, and it is self-contained: the training image is built from this repository, the drivers import Reef's code from this repository, and no script refers to another checkout. Both benchmarks have a switch between synchronous and asynchronous training, so the two modes can be compared with everything else equal.
+The SAO paper trains Qwen3-30B-A3B after a tool-integrated-reasoning SFT, with Python tools, full-parameter updates, a 128k window, 128 rollouts per step and about 1,000 steps. This repository is for low-resource reproduction and investigation: trains Qwen3.5-4B with LoRA on two 48 GB GPUs with a 32k window. The critic warm-up and the SAO objective settings are the paper's.
 
-Status: migrated, not yet tested in this repository. See [Status and known gaps](#status-and-known-gaps).
+This repo employs two benchmarks: AppWorld (https://appworld.dev/appworld/) (multi-turn `react_code` agent tasks) and math reasoning: train split of DeepMath, and evaluation split of on AIME 2024 and 2025.
+
+Both benchmarks have a switch between synchronous and asynchronous training, so the two modes can be compared with everything else equal.
+
+Status: migrated, testing in progress. See [Status and known gaps](#status-and-known-gaps), originally forked from [Reef](https://github.com/Human-Agent-Society/reef)
 
 ## Provenance
 
@@ -20,12 +24,6 @@ Reef is licensed under Apache-2.0 (see `LICENSE`). This fork keeps the license a
 
 Validation of the stack: on this code (image `reef:sao-76fb540e`), the AppWorld run `appworld-qwen35-tp2-warmup40-ds-b15-20261106T151238` trained 180 of 180 steps with the critic warm-up and no crash. Its best checkpoint solved 125 of 252 tasks (dev + test_normal + test_challenge, scenario-level split).
 
-## What was removed
-
-- All recipes except `recipes/sao/`: basic, beta, gepa, meta_harness, openclawrl, sdft, sdpo, skillclaw and tttd. Their tests, documentation pages and tutorials were removed too.
-- The TTT-Discover target in `docker/Dockerfile.reef`, and the openclawrl lint exception in `pyproject.toml`.
-- All experiment lines other than AppWorld and math (FinQA, DeepCoder, SkillLearnBench, .36 evaluation), and all one-off orchestration scripts.
-- The `third_party/cordis/` submodule (a harness-evolution dependency). The SAO path does not use it.
 
 ## Layout
 
@@ -163,6 +161,3 @@ python3 math/eval_table_run.py /works/yanan/sao-math/eval/<run>
    - Ready as they are: `eval_math.py`, `serve_eval.sh`, `eval_run_adapters.sh`, `eval_table_run.py`, `summarize_run.py`, `adapter_check.py`, `prepare_data.py` and `data/`. Their default image is now `reef:sao-76fb540e`.
 5. Host-specific paths (`/home/yanan/...`, `/works/yanan/...`) and host names (.16, .24, .29) are still hard-coded in the launchers.
 
-## Deviations from the paper
-
-The paper trains Qwen3-30B-A3B after a tool-integrated-reasoning SFT, with Python tools, full-parameter updates, a 128k window, 128 rollouts per step and about 1,000 steps. This repository trains Qwen3.5-4B with LoRA on two 48 GB GPUs with a 32k window. The critic warm-up and the SAO objective settings are the paper's.

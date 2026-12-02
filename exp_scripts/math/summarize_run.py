@@ -4,9 +4,13 @@
 
 Reads:
   records/stream.jsonl  one line per scored rollout (stream.py): score, completion_tokens, finish_reason,
-                        serving_release_id (the newest release when the rollout was sent), recorded_at
-  releases.json         the scenario's release chain, oldest first (launch.sh saves it before the stack stops):
-                        the base release, then one release per committed training step, each with recorded_at
+                        recorded_at and seconds (so the time the rollout was sent)
+  releases.json         the scenario's release chain (launch.sh saves it before the stack stops): the base release,
+                        then one release per committed training step, each with recorded_at. This Reef lists the
+                        newest first, so the rows are ordered by recorded_at here.
+
+A rollout belongs to the newest release recorded before the rollout was sent. stream.py's own serving_release_id
+cannot be used: it takes the last row of the list, which on this Reef is always the base release.
   gpu.csv               nvidia-smi every 10 s (memory.used MiB, utilization %) per GPU
 
 Prints, per release (the weights that served the rollouts): rollouts, mean reward, truncation rate and
@@ -17,6 +21,7 @@ GPU utilization, and GPU-hours (wall time x 2 GPUs).
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import json
 from collections import OrderedDict
@@ -25,7 +30,8 @@ from pathlib import Path
 def releases(path: Path) -> "OrderedDict[str, float]":
     """Release id -> recorded time (epoch seconds), oldest first: the base, then one release per training step."""
     rows = json.loads(path.read_text())["releases"]
-    return OrderedDict((str(row["release_id"]), float(row.get("recorded_at") or 0.0)) for row in rows)
+    recorded = [(float(row["recorded_at"] or 0.0), str(row["release_id"])) for row in rows]  # the base has none
+    return OrderedDict((release, recorded_at) for recorded_at, release in sorted(recorded))
 
 
 def gpu_stats(path: Path) -> dict:
@@ -57,9 +63,14 @@ def main() -> None:
     run = args.run_dir
     records = [json.loads(line) for line in open(run / "records" / "stream.jsonl") if line.strip()]
     order = releases(run / "releases.json")
+    times = list(order.values())
+    by_step: dict[int, list[dict]] = {}
+    for record in records:
+        sent_at = record["recorded_at"] - record["seconds"]
+        by_step.setdefault(max(0, bisect.bisect_right(times, sent_at) - 1), []).append(record)
     steps = []
     for index, (release, recorded_at) in enumerate(order.items()):
-        served = [r for r in records if str(r.get("serving_release_id")) == release]
+        served = by_step.get(index, [])
         if not served:
             steps.append({"step": index, "release": release, "rollouts": 0, "recorded_at": recorded_at})
             continue

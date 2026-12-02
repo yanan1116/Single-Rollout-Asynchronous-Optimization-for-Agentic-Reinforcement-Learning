@@ -46,7 +46,7 @@ tinker = [
 ]
 postgres = ["psycopg[binary]>=3.1,<4"]
 # E2B cloud sandboxes for evaluation episodes and the agent proposer.
-e2b = ["e2b>=2.46", "connectrpc>=0.11.1,<0.13"]
+e2b = ["e2b>=2.46", "connectrpc>=0.11.1,<0.14"]
 # Provider-neutral experiment tracking. Non-Slime training backends can opt in
 # without installing the Slime/GPU dependency stack.
 wandb = [

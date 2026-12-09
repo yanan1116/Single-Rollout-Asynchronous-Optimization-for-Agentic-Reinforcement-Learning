@@ -3,14 +3,14 @@
 # vendor/ and tomli_w from .reef-deps/; the third-party needs are the tokenizer that counts prompt tokens and,
 # for DeepCoder, the grader's and the data setup's packages (last block).
 # Versions are those of the venv every earlier run used (finqa/venv_constraints.txt, applied as constraints).
-transformers==5.5.4
-tokenizers==0.22.2
+transformers==5.24.1
+tokenizers==0.23.3
 jinja2==3.1.6
 huggingface-hub==1.28.0
 safetensors==0.8.0
-numpy==2.4.6
+numpy==2.5.5
 # DeepCoder: pyarrow reads the hidden tests (deepcoder_grader.py); every graded program starts with the rLLM
 # BASE_IMPORTS, which import numpy and pandas; datasets builds the data (deepcoder/setup_data.py).
-pandas==3.0.5
+pandas==3.1.1
 pyarrow==25.0.1
-datasets==5.0.1
+datasets==5.2.0

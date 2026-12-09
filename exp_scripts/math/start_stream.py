@@ -32,7 +32,11 @@ from pathlib import Path
 
 from reef_client import ReefClient, ReefClientError
 
-SERVICE_URL = "http://127.0.0.1:8900"  # stream.py's constants
+DEFAULT_SERVICE_URL = "http://127.0.0.1:8900"  # stream.py's constant
+# REEF_SERVICE_URL (launch.sh sets it for MODE=sync): another Reef port, for a second single-GPU stack on the host.
+# stream.py hard-codes its URL, so load_stream() rewrites it in the stream's globals (sync mode calls the stream's
+# functions); the async mode runs stream.py as __main__ and needs the default URL. Unset: as before.
+SERVICE_URL = os.environ.get("REEF_SERVICE_URL", DEFAULT_SERVICE_URL)
 TOKEN = "reef-local"
 SCENARIO = os.environ.get("SAO_SCENARIO", "sao-smoke")
 READY_TIMEOUT_S = 3600
@@ -85,6 +89,9 @@ def load_stream() -> dict:
         raise SystemExit(f"start_stream: {STREAM} not found")
     sys.path.insert(0, str(STREAM.parent))  # stream.py imports its grader from its own directory
     stream = runpy.run_path(str(STREAM), run_name="stream")
+    if SERVICE_URL != stream["SERVICE_URL"]:
+        stream["one_rollout"].__globals__["SERVICE_URL"] = SERVICE_URL  # the namespace every stream function reads
+        stream["SERVICE_URL"] = SERVICE_URL
     if stream["SCENARIO"] != SCENARIO:
         raise SystemExit(f"start_stream: {STREAM} reports to scenario {stream['SCENARIO']!r}, "
                          f"SAO_SCENARIO is {SCENARIO!r}")
@@ -94,6 +101,9 @@ def load_stream() -> dict:
 if __name__ == "__main__":
     if not os.environ.get("SAO_PROGRESS_FILE"):
         raise SystemExit("start_stream: SAO_PROGRESS_FILE is not set; stream.py would not pace generation")
+    if SERVICE_URL != DEFAULT_SERVICE_URL:
+        raise SystemExit(f"start_stream: the async mode runs stream.py as is, on {DEFAULT_SERVICE_URL}; "
+                         f"REEF_SERVICE_URL={SERVICE_URL} is for MODE=sync")
     load_stream()  # the scenario check; the run below executes the file again as __main__
     print(f"start_stream: stream {STREAM}, scenario {SCENARIO}", flush=True)
     wait_for_engine()

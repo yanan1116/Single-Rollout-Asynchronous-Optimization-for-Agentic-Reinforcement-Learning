@@ -1,0 +1,23 @@
+The rLLM DeepCoder verifier, vendored from our rllm repository (/home/yanan/agents/rllm, a fork of rllm-org/rllm)
+at commit ce22f908 (2026-11-20). No source file had uncommitted changes. Vendored 2026-12-02.
+
+verbatim (byte-identical to the source at ce22f908; SHA256SUMS, check with: sha256sum -c SHA256SUMS)
+  code_utils/livecodebench.py   rllm/rewards/code_utils/livecodebench.py
+  code_utils/utils.py           rllm/rewards/code_utils/utils.py
+  reward_types.py               rllm/rewards/reward_types.py
+  grader_preload.py             exp_scripts/deepcoder-run/grader_preload.py
+
+reduced or adapted (each file's docstring lists the changes)
+  code_reward.py                rllm/rewards/code_reward.py: only the livecodebench/taco path; other datasets' checkers
+                                and their imports removed; the functions on the path are unchanged
+  compatible_grader.py          exp_scripts/deepcoder-run/compatible_grader.py: imports and forkserver preload names
+  deepcoder_eval.py             cookbooks/deepcoder/deepcoder_eval.py: rllm types replaced; scoring body unchanged
+  prompts.py                    SYSTEM_PROMPT from cookbooks/deepcoder/deepcoder_flow.py; LCB_* from
+                                rllm/system_prompts.py; fetch_live_code_bench_system_prompt from rllm/data/utils.py
+
+new
+  __init__.py, code_utils/__init__.py   package markers (docstring only)
+
+Parity check (2026-12-02, .29): 213 cases (deepcoder/check_grader.py --per-subset 40, seed 0) graded by this copy
+and by the rLLM original (rllm .venv, PYTHONPATH as the 2026-09 SAO run) gave identical is_correct, timeout flag
+and passed-test count for every case.

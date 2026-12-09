@@ -75,6 +75,7 @@ stack, e.g. to switch to --difficulty_sampling between epochs); SAO_BUDGET stays
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import queue as queue_module
@@ -87,6 +88,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
+from typing import Iterator
 
 from reef_client import ReefClient, ReefClientError
 
@@ -202,15 +204,18 @@ def load_problems() -> list[str]:
     return tasks
 
 
-def problem_order(problems: list[str], budget: int) -> list[str]:
-    """Uniform without replacement within an epoch, reshuffled each epoch (the FinQA driver's order)."""
+def problem_stream(problems: list[str]) -> Iterator[str]:
+    """Uniform without replacement within an epoch, reshuffled each epoch (the FinQA driver's order), endless."""
     rng = random.Random(SEED)
-    order: list[str] = []
-    while len(order) < budget:
+    while True:
         epoch = list(problems)
         rng.shuffle(epoch)
-        order.extend(epoch)
-    return order[:budget]
+        yield from epoch
+
+
+def problem_order(problems: list[str], budget: int) -> list[str]:
+    """The first ``budget`` tasks of problem_stream."""
+    return list(itertools.islice(problem_stream(problems), budget))
 
 
 class DifficultySampler:
@@ -571,7 +576,12 @@ def main() -> None:
     except RuntimeError as error:
         raise SystemExit(f"app descriptions: {error}") from error
     problems = load_problems()
-    order = [] if DIFFICULTY_SAMPLING else problem_order(problems, BUDGET)[START_DONE:]
+    # SAO_BUDGET counts REPORTED episodes. A dropped episode that is not re-queued (too_long, ungradable) used to
+    # spend one of the BUDGET order slots, so a length-filtered run ran out of tasks and stopped short of BUDGET
+    # (the 2026-12-02 2gpu async smoke: 50 of 80). The order now continues from the same seeded stream after its
+    # first BUDGET tasks (which are unchanged), so every run reports BUDGET episodes = BUDGET / BATCH steps.
+    stream = None if DIFFICULTY_SAMPLING else problem_stream(problems)
+    order = [] if stream is None else list(itertools.islice(stream, BUDGET))[START_DONE:]
     sampler = (DifficultySampler(problems, DIFFICULTY_HISTORY, DIFFICULTY_WINDOW, DIFFICULTY_FLOOR, SEED + START_DONE)
                if DIFFICULTY_SAMPLING else None)
     if START_DONE and not SYNC_BATCHES:
@@ -643,7 +653,13 @@ def main() -> None:
                 if not pending and done % BATCH == 0:
                     wait_for_publication(batch)  # nothing in flight: the next batch starts on the new weights
                 room = BATCH - (done - batch * BATCH) - len(pending)  # episodes this batch still needs
-            while len(pending) < IN_FLIGHT and (queue or sampler is not None) and room > 0:
+            else:
+                room = BUDGET - done - len(pending)  # never more episodes in flight than the budget still needs
+            while len(pending) < IN_FLIGHT and room > 0:
+                if not queue and stream is not None:
+                    queue.append(next(stream))  # past the first BUDGET tasks: only after non-re-queued drops
+                if not queue and sampler is None:
+                    break
                 if not SYNC_BATCHES:
                     pacer.wait(done)
                 if sampler is not None and not queue:

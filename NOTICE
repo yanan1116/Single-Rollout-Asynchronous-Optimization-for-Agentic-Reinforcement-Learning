@@ -16,3 +16,8 @@ Changes made in this repository (2026-12-01):
   openclawrl lint exception from pyproject.toml.
 - Replaced the experiment scripts with the AppWorld and math SAO lines.
 - Replaced README.md; removed README.zh.md and README.i18n.yaml.
+
+Changes made in this repository (2026-12-04):
+- Added the --sao-advantage gae|prpo option to recipes/sao/slime (default gae, SAO unchanged): prpo is rLLM's
+  critic-free PRPO (batch-normalized reward per rollout, PPO clipped surrogate), with tests in
+  tests/reef_service/test_sao_prpo.py. Launchers choose it with ALGO=sao|prpo.

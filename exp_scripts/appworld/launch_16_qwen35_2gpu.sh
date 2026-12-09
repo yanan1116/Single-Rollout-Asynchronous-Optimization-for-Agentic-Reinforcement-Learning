@@ -30,6 +30,17 @@
 # SAO_CFG_VARIANT=ppo (original base) or ppo-sftinit-r11 (SFT base), which refuses to start without it. Unset: as before.
 # SAO_DRIVER_FLAGS adds stream_appworld.py flags after --sync (DRIVER_MODE=sync) --no_think (user, 2026-11-06: every task in a
 # container, e.g. "--container_servers --episode_timeout_s 2400"). Unset: as before.
+# LAYOUT=1gpu (user rule 2026-12-03: sync SAO on ONE GPU; DRIVER_MODE=sync only): the 2gpu config (or its -smoke /
+# variant twin) with the two lines of the single-GPU colocated layout changed, colocate true and num-gpus-per-node "1"
+# (as math/launch.sh MODE=sync), on host GPU GPU (default 0); sample cap 16384 like 2gpu (the actor holds the full
+# vocabulary logits on one GPU); STACK_MEMORY 200g (120g was OOM-killed at batch 64). The run's config is written to results/appworld/<TAG>/serve.yaml.
+# ALGO=sao|prpo selects the method (default sao, as before). prpo (user, 2026-12-04): rLLM's critic-free PRPO; the
+# run's config is the SAO config passed through scripts/prpo_config.py (no critic, no warm-up, --sao-advantage prpo,
+# PPO clip 0.2/0.28; everything else equal) and STACK_SAO_ECHO=1 mounts this checkout's recipes/sao/slime files,
+# which implement the switch. Its run root and tag carry -prpo.
+# BATCH=N (optional) sets the run config's batch-size and global_batch_size (= SAO_BATCH) to N, e.g. 64 (user,
+# 2026-12-04: the PRPO formal run); the run's config is then written to results/appworld/<TAG>/serve.yaml and the tag
+# carries -b<N>. Choose SAO_BUDGET as a multiple of N (a sync run trains only whole batches). Unset: the config's batch.
 # A GPU memory sampler writes RUN_ROOT/ops/gpu-mem.log every 10 s while the launcher runs.
 #
 # Host settings: STACK_NETWORK=private (own Ray), STACK_TE_FA2_SM89_HDIM256=1 (FlashAttention-2 for
@@ -42,8 +53,24 @@ REPRO="$(cd "$HERE/.." && pwd)"
 [ "$(hostname)" = tai ] || [ -d /works/yanan ] || { echo "run this on .16 (/works/yanan is its NVMe)" >&2; exit 1; }
 export IMAGE=${IMAGE:-reef:sao-76fb540e}
 export LAYOUT=${LAYOUT:-2gpu}
-case "$LAYOUT" in 2gpu|tp2) ;; *) echo "LAYOUT must be 2gpu or tp2, got $LAYOUT" >&2; exit 1 ;; esac
+case "$LAYOUT" in 2gpu|tp2|1gpu) ;; *) echo "LAYOUT must be 2gpu, tp2 or 1gpu, got $LAYOUT" >&2; exit 1 ;; esac
 DRIVER_MODE=${DRIVER_MODE:-sync}
+ALGO=${ALGO:-sao}
+case "$ALGO" in sao|prpo) ;; *) echo "ALGO must be sao or prpo, got $ALGO" >&2; exit 1 ;; esac
+if [ "$LAYOUT" = 1gpu ]; then
+  [ "$DRIVER_MODE" = sync ] || { echo "LAYOUT=1gpu is colocated: DRIVER_MODE must be sync" >&2; exit 1; }
+  GPU=${GPU:-0}
+  [[ "$GPU" =~ ^[0-9]$ ]] || { echo "GPU must be one host GPU index, got $GPU" >&2; exit 1; }
+  export STACK_GPUS=$GPU
+else
+  [ -z "${GPU:-}" ] || { echo "GPU selects the card of LAYOUT=1gpu only" >&2; exit 1; }
+fi
+CFG_LAYOUT=$LAYOUT; [ "$LAYOUT" = 1gpu ] && CFG_LAYOUT=2gpu   # 1gpu: the 2gpu config with two lines changed
+ALGO_SUFFIX=""; [ "$ALGO" = prpo ] && ALGO_SUFFIX=-prpo
+if [ -n "${BATCH:-}" ]; then
+  [[ "$BATCH" =~ ^[1-9][0-9]*$ ]] || { echo "BATCH must be a positive integer, got $BATCH" >&2; exit 1; }
+  ALGO_SUFFIX=$ALGO_SUFFIX-b$BATCH
+fi
 case "$DRIVER_MODE" in
   sync) SYNC_FLAG=--sync ;;
   async) [ "$LAYOUT" = 2gpu ] || { echo "DRIVER_MODE=async needs LAYOUT=2gpu (tp2 is colocated: it cannot sample while it trains)" >&2; exit 1; }
@@ -62,37 +89,68 @@ if [ -n "${SAO_CFG_VARIANT:-}" ]; then
   esac
 fi
 case "$MODE" in
-  smoke)  export CFG=/repro/configs/serve-appworld-qwen35-$LAYOUT-smoke$ECHO_SUFFIX.yaml
-          export RUN_ROOT=${RUN_ROOT:-/works/yanan/reef-sao-appworld-qwen35-$LAYOUT-smoke$ECHO_SUFFIX}
+  smoke)  export CFG=/repro/configs/serve-appworld-qwen35-$CFG_LAYOUT-smoke$ECHO_SUFFIX.yaml
+          export RUN_ROOT=${RUN_ROOT:-/works/yanan/reef-sao-appworld-qwen35-$LAYOUT-smoke$ECHO_SUFFIX$ALGO_SUFFIX}
           export SAO_BUDGET=${SAO_BUDGET:-48} SAO_IN_FLIGHT=4
-          export TAG=${TAG:-appworld-qwen35-$LAYOUT-smoke$ECHO_SUFFIX-$DRIVER_MODE-$(date +%Y%m%dT%H%M%S)} ;;
-  formal) export CFG=/repro/configs/serve-appworld-qwen35-$LAYOUT$ECHO_SUFFIX.yaml
-          export RUN_ROOT=${RUN_ROOT:-/works/yanan/reef-sao-appworld-qwen35-$LAYOUT$ECHO_SUFFIX}
+          export TAG=${TAG:-appworld-qwen35-$LAYOUT-smoke$ECHO_SUFFIX$ALGO_SUFFIX-$DRIVER_MODE-$(date +%Y%m%dT%H%M%S)} ;;
+  formal) export CFG=/repro/configs/serve-appworld-qwen35-$CFG_LAYOUT$ECHO_SUFFIX.yaml
+          export RUN_ROOT=${RUN_ROOT:-/works/yanan/reef-sao-appworld-qwen35-$LAYOUT$ECHO_SUFFIX$ALGO_SUFFIX}
           # 10 epochs x 90 tasks, 15 per step -> 60 steps. SAO_BUDGET overrides the episodes (user, 2026-11-03:
           # the sftinit-r11 run trains 20 epochs = 1800); unset: 900 as before.
-          export SAO_BUDGET=${SAO_BUDGET:-900} SAO_IN_FLIGHT=15
-          export TAG=${TAG:-appworld-qwen35-$LAYOUT$ECHO_SUFFIX-b15-$DRIVER_MODE-$(date +%Y%m%dT%H%M%S)} ;;
+          export SAO_BUDGET=${SAO_BUDGET:-900} SAO_IN_FLIGHT=${SAO_IN_FLIGHT:-15}  # SAO_IN_FLIGHT: e.g. 30 with the inflight30 config; unset: 15 as before
+          export TAG=${TAG:-appworld-qwen35-$LAYOUT$ECHO_SUFFIX$ALGO_SUFFIX$([ -z "${BATCH:-}" ] && echo -b15)-$DRIVER_MODE-$(date +%Y%m%dT%H%M%S)} ;;
   *) echo "mode must be smoke or formal" >&2; exit 1 ;;
 esac
-export STACK_NETWORK=private STACK_TE_FA2_SM89_HDIM256=1 STACK_MEMORY=${STACK_MEMORY:-160g}
+export STACK_NETWORK=private STACK_TE_FA2_SM89_HDIM256=1
+# 1gpu: 200g. The 2026-12-04 PRPO run (batch 64) was docker-OOMKilled at 120g in its second batch.
+if [ "$LAYOUT" = 1gpu ]; then export STACK_MEMORY=${STACK_MEMORY:-200g}; else export STACK_MEMORY=${STACK_MEMORY:-160g}; fi
 export STACK_SAO_ECHO=${SAO_ECHO:-${SAO_MOUNT_RECIPE:-0}}
+[ "$ALGO" = prpo ] && STACK_SAO_ECHO=1   # the --sao-advantage switch lives in this checkout's recipes/sao/slime
 export NVTE_DEBUG=${NVTE_DEBUG:-1} NVTE_DEBUG_LEVEL=${NVTE_DEBUG_LEVEL:-1}
 export APPWORLD_ROOT=/home/yanan/appworld-root
 # Train every sample that fits the 32k window (user, 2026-10-09): with the actor on its own 48 GB GPU the
 # 16384 length filter of the colocated runs is not needed. max-tokens-per-gpu stays 16384 (packing knob);
 # a longer sample gets a micro-batch of its own.
-if [ "$LAYOUT" = 2gpu ]; then export SAO_MAX_SAMPLE_TOKENS=${SAO_MAX_SAMPLE_TOKENS:-16384}; else export SAO_MAX_SAMPLE_TOKENS=${SAO_MAX_SAMPLE_TOKENS:-32768}; fi
+if [ "$LAYOUT" = tp2 ]; then export SAO_MAX_SAMPLE_TOKENS=${SAO_MAX_SAMPLE_TOKENS:-32768}; else export SAO_MAX_SAMPLE_TOKENS=${SAO_MAX_SAMPLE_TOKENS:-16384}; fi
 docker image inspect "$IMAGE" >/dev/null || { echo "image $IMAGE is not on this host" >&2; exit 1; }
 [ -e "$RUN_ROOT/state" ] && { echo "$RUN_ROOT/state exists; a fresh run needs a fresh RUN_ROOT" >&2; exit 1; }
-busy=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk '$1 > 1000' | wc -l)
-[ "$busy" = 0 ] || { echo "a GPU on this host is in use; refusing to launch" >&2; exit 1; }
+if [ "$LAYOUT" = 1gpu ]; then
+  busy=$(nvidia-smi -i "$GPU" --query-gpu=memory.used --format=csv,noheader,nounits | awk '$1 > 1000' | wc -l)
+else
+  busy=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk '$1 > 1000' | wc -l)
+fi
+[ "$busy" = 0 ] || { echo "a GPU this run needs is in use; refusing to launch" >&2; exit 1; }
+if [ "$LAYOUT" = 1gpu ] || [ "$ALGO" = prpo ] || [ -n "${BATCH:-}" ]; then
+  # The run's own config, derived from the repository file: results/ is mounted in the stack at /repro/results.
+  RUN_CFG=$REPRO/results/appworld/$TAG/serve.yaml
+  mkdir -p "$(dirname "$RUN_CFG")"
+  cp "$REPRO/${CFG#/repro/}" "$RUN_CFG"
+  if [ "$LAYOUT" = 1gpu ]; then   # one GPU, colocated: the only two lines that change
+    sed -i -e 's/^  colocate: false/  colocate: true/' -e 's/^    num-gpus-per-node: "2"/    num-gpus-per-node: "1"/' "$RUN_CFG"
+    [ "$(grep -cE '^  colocate: true|^    num-gpus-per-node: "1"' "$RUN_CFG")" = 2 ] \
+      || { echo "could not set the single-GPU colocated layout in $RUN_CFG" >&2; exit 1; }
+  fi
+  if [ "$ALGO" = prpo ]; then
+    python3 "$REPRO/scripts/prpo_config.py" "$RUN_CFG" || { echo "could not write the PRPO config" >&2; exit 1; }
+  fi
+  if [ -n "${BATCH:-}" ]; then   # both batch sizes must agree (recipe batch-size = Slime global_batch_size = SAO_BATCH)
+    sed -i -E -e "s/^(    batch-size: )[0-9]+/\1$BATCH/" -e "s/^(    global_batch_size: )[0-9]+/\1$BATCH/" "$RUN_CFG"
+    [ "$(grep -cE "^    (batch-size|global_batch_size): $BATCH( |\$)" "$RUN_CFG")" = 2 ] \
+      || { echo "could not set the batch size $BATCH in $RUN_CFG" >&2; exit 1; }
+    if [ "$DRIVER_MODE" = sync ] && [ $((SAO_BUDGET % BATCH)) != 0 ]; then
+      echo "SAO_BUDGET $SAO_BUDGET is not a multiple of BATCH $BATCH (a sync run trains whole batches only)" >&2; exit 1
+    fi
+  fi
+  export CFG_SOURCE=$CFG CFG=/repro/results/appworld/$TAG/serve.yaml
+fi
 mkdir -p "$RUN_ROOT/ops"
 {
   echo "started_at=$(TZ=America/New_York date '+%FT%T%z') host=$(hostname) mode=$MODE tag=$TAG"
   echo "image=$IMAGE ($(docker image inspect -f '{{.Id}}' "$IMAGE")) cfg=$CFG run_root=$RUN_ROOT budget=$SAO_BUDGET in_flight=$SAO_IN_FLIGHT"
-  echo "driver_mode=$DRIVER_MODE sync_flag=${SYNC_FLAG:-none} ahead=${SAO_AHEAD:-driver default}"
-  echo "stack: layout=$LAYOUT network=$STACK_NETWORK te_fa2_patch=$STACK_TE_FA2_SM89_HDIM256 memory=$STACK_MEMORY nvte_debug=$NVTE_DEBUG max_sample_tokens=$SAO_MAX_SAMPLE_TOKENS problems=${SAO_PROBLEMS:-train90} sao_echo=$STACK_SAO_ECHO driver_flags=${SAO_DRIVER_FLAGS:-}"
-  (cd "$REPRO" && sha256sum "configs/$(basename "$CFG")" appworld/run_appworld.sh appworld/stream_appworld.py appworld/appworld_container.py scripts/start_stack.sh)
+  echo "driver_mode=$DRIVER_MODE sync_flag=${SYNC_FLAG:-none} ahead=${SAO_AHEAD:-driver default} algo=$ALGO${CFG_SOURCE:+ cfg_source=$CFG_SOURCE}"
+  echo "stack: layout=$LAYOUT${STACK_GPUS:+ gpu=$STACK_GPUS} network=$STACK_NETWORK te_fa2_patch=$STACK_TE_FA2_SM89_HDIM256 memory=$STACK_MEMORY nvte_debug=$NVTE_DEBUG max_sample_tokens=$SAO_MAX_SAMPLE_TOKENS problems=${SAO_PROBLEMS:-train90} sao_echo=$STACK_SAO_ECHO driver_flags=${SAO_DRIVER_FLAGS:-}"
+  (cd "$REPRO" && sha256sum "${CFG#/repro/}" ${CFG_SOURCE:+"${CFG_SOURCE#/repro/}"} appworld/run_appworld.sh appworld/stream_appworld.py appworld/appworld_container.py scripts/start_stack.sh \
+    $([ "$ALGO" = prpo ] && echo scripts/prpo_config.py))
   if [ "$STACK_SAO_ECHO" = 1 ]; then
     (cd "$REPRO/.." && sha256sum recipes/sao/slime/__init__.py recipes/sao/slime/objective.py recipes/sao/slime/echo.py)
   fi

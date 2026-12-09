@@ -1,4 +1,4 @@
-"""Training-side summary of one SAO math run (run directory written by launch.sh), standard library only.
+"""Training-side summary of one SAO math or DeepCoder run (run directory written by launch.sh), standard library only.
 
   python3 summarize_run.py /works/yanan/sao-math/runs/<run> [--json out.json]
 

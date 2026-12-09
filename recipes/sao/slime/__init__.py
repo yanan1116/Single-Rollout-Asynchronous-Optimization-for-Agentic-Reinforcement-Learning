@@ -26,6 +26,9 @@ DEFAULT_CRITIC_LAMBDA = 1.0
 # Which non-action tokens ECHO predicts: the text inside <tool_response> blocks, or every non-action token.
 DEFAULT_ECHO_SPAN = "tool"
 ECHO_SPANS = ("tool", "all")
+# --sao-advantage: "gae" is SAO (value model + skip-observation GAE + DIS loss); "prpo" is rLLM's critic-free PRPO
+# (batch-normalized reward per rollout + PPO's clipped surrogate), an off-by-default switch (user, 2026-12-04).
+ADVANTAGE_ESTIMATORS = ("gae", "prpo")
 
 
 @dataclass(frozen=True)
@@ -43,6 +46,8 @@ class SaoSettings:
     # Adaptive weight: keep the ECHO term at this fraction of SAO's policy loss (0 = the fixed coef); coef is the cap.
     echo_target_ratio: float = 0.0
     echo_ema: float = 0.9
+    # "prpo": no critic; advantage (r - mean(r)) / (std(r) + 1e-6) over the step's batch; PPO clipped loss.
+    advantage: str = "gae"
 
 
 @register_loss_family
@@ -89,6 +94,7 @@ class SaoAlgorithm(SlimeAlgorithm):
     required_objective_hooks = ("custom_pg_loss_function_path", "custom_advantage_function_path")
 
     _schedule: SaoSchedule
+    _advantage: str = "gae"
 
     # --- stage 1: configure ---
 
@@ -99,11 +105,19 @@ class SaoAlgorithm(SlimeAlgorithm):
         args.compute_advantages_and_returns = True
 
     def policy_gradient_weight(self, args: Namespace) -> PolicyGradientWeight:
+        # Read only by score centering, which PRPO refuses (validate_specific_args): PPO's clipped surrogate has
+        # no single f(r) of this form.
         # compute_sao_loss: -sg(f(r)) * A * log p with r against the rollout
         # log-probs and f(r) = r strictly inside (1 - eps_clip, 1 + eps_clip_high).
         return PolicyGradientWeight("masked", lower=1.0 - args.eps_clip, upper=1.0 + args.eps_clip_high)
 
     def validate_specific_args(self, args: Namespace, source: str) -> None:
+        advantage = getattr(args, "sao_advantage", "gae")
+        if advantage not in ADVANTAGE_ESTIMATORS:
+            raise RuntimeError(f"{source} requires --sao-advantage in {ADVANTAGE_ESTIMATORS}, got {advantage!r}")
+        if advantage == "prpo":
+            self._validate_prpo_args(args, source)
+            return
         if not getattr(args, "use_critic", False):
             raise RuntimeError(
                 f"{source} requires a value model; pass --use-critic on the Slime driver so the critic group is created"
@@ -174,6 +188,28 @@ class SaoAlgorithm(SlimeAlgorithm):
                     f"{source}: --sao-echo-coef extends the policy loss; --loss-type must be policy_loss"
                 )
 
+    def _validate_prpo_args(self, args: Namespace, source: str) -> None:
+        """``--sao-advantage prpo``: critic-free, every step trains the actor, plain PPO clip band, nothing SAO-only."""
+        if getattr(args, "use_critic", False):
+            raise RuntimeError(f"{source}: --sao-advantage prpo has no value model; drop --use-critic")
+        if getattr(args, "num_critic_only_steps", 0):
+            raise RuntimeError(f"{source}: --sao-advantage prpo has no critic warm-up; --num-critic-only-steps must be 0")
+        for flag, name in (
+            ("sao_length_adaptive_lambda", "--sao-length-adaptive-lambda"),
+            ("score_centering", "--score-centering"),
+        ):
+            if getattr(args, flag, False):
+                raise RuntimeError(f"{source}: --sao-advantage prpo does not use {name}")
+        if getattr(args, "sao_echo_coef", 0.0):
+            raise RuntimeError(f"{source}: --sao-advantage prpo is not combined with ECHO (--sao-echo-coef)")
+        eps_low = getattr(args, "eps_clip", None)
+        eps_high = getattr(args, "eps_clip_high", None)
+        for name, value in (("--eps-clip", eps_low), ("--eps-clip-high", eps_high)):
+            if not isinstance(value, Real) or isinstance(value, bool) or not 0 <= float(value) < 1:
+                raise RuntimeError(f"{source}: --sao-advantage prpo requires {name} in [0, 1) (rLLM: 0.2 / 0.28)")
+        if not getattr(args, "eps_clip_high_explicit", True):
+            raise RuntimeError(f"{source}: --sao-advantage prpo requires an explicit --eps-clip-high (rLLM: 0.28)")
+
     def parse_specific_options(self, arguments: Sequence[str]) -> tuple[SaoSettings, list[str]]:
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, argument_default=argparse.SUPPRESS)
         parser.add_argument(
@@ -243,6 +279,17 @@ class SaoAlgorithm(SlimeAlgorithm):
             type=float,
             help="EMA decay of the |pg_loss| and echo_ce averages behind --sao-echo-target-ratio. Default 0.9.",
         )
+        parser.add_argument(
+            "--sao-advantage",
+            dest="advantage",
+            choices=ADVANTAGE_ESTIMATORS,
+            help=(
+                "Advantage estimator. 'gae' (default): SAO, value model + skip-observation GAE + DIS loss. "
+                "'prpo': rLLM's critic-free PRPO, each rollout's advantage is its reward normalized over the step's "
+                "batch, (r - mean) / (std + 1e-6), trained with PPO's clipped surrogate; needs no --use-critic and "
+                "--num-critic-only-steps 0."
+            ),
+        )
         options, remaining = parser.parse_known_args(list(arguments))
         return SaoSettings(**vars(options)), remaining
 
@@ -257,6 +304,7 @@ class SaoAlgorithm(SlimeAlgorithm):
         args.sao_echo_rules = settings.echo_rules
         args.sao_echo_target_ratio = settings.echo_target_ratio
         args.sao_echo_ema = settings.echo_ema
+        args.sao_advantage = settings.advantage
 
     # --- stage 2: shape row ---
 
@@ -294,12 +342,18 @@ class SaoAlgorithm(SlimeAlgorithm):
         if config is not None and not isinstance(config, SaoSettings):
             raise TypeError("sao bridge algorithm config must be SaoSettings")
         bound = SaoAlgorithm()
+        bound._advantage = config.advantage if isinstance(config, SaoSettings) else "gae"
         if critic_steps_per_actor is None:
             critic_steps_per_actor = DEFAULT_CRITIC_STEPS_PER_ACTOR
         bound._schedule = SaoSchedule(critic_steps_per_actor, critic_only_steps)
         return bound
 
     def train(self, rollout_id, refs, *, actor_group, critic_group, resolve):
+        if self._advantage == "prpo":
+            if critic_group is not None:
+                raise RuntimeError("--sao-advantage prpo has no value model, but the bridge was booted with one")
+            actor_results = list(resolve(actor_group.async_train(rollout_id, refs)) or ())
+            return TrainResult(actor_results, {"sao/critic_updates": 0, "sao/actor_trained": 1})
         if critic_group is None:
             raise RuntimeError(
                 "SAO requires a value model, but the bridge was booted without one; start the driver with --use-critic"

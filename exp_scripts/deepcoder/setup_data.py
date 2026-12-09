@@ -135,8 +135,9 @@ def main() -> None:
     parser.add_argument("--num-proc", type=int, default=16, help="datasets.map workers (the source's 16)")
     args = parser.parse_args()
     out_dir = Path(args.data_dir).resolve()
-    if str(out_dir).startswith("/home/yanan/agents/"):
-        raise SystemExit(f"{out_dir} is on the NFS tree; the data must be on the training host's local disk")
+    repository = HERE.parents[1]
+    if out_dir.is_relative_to(repository) or str(out_dir).startswith("/home/yanan/agents/"):
+        raise SystemExit(f"{out_dir} is inside the repository or on the NFS tree; use the training host's local disk")
     done = [name for name in ("train.parquet", "test.parquet", "manifest.json") if (out_dir / name).exists()]
     if done:
         raise SystemExit(f"{out_dir} already holds {done}; remove them to rebuild")

@@ -27,6 +27,12 @@
 # training pool), IMAGE (reef:sao-76fb540e), RUNS_ROOT (/works/yanan/sao-<BENCH>/runs), MODEL_DIR (the eosfix
 # Qwen3.5-4B). DeepCoder only: DEEPCODER_DATA (/home/yanan/reef-sao/deepcoder-data, from deepcoder/setup_data.py),
 # DEEPCODER_GRADE_CONCURRENCY (16), GRADER_MAX_AS_GB (16).
+# GPU layout (user rule 2026-12-03, every benchmark): MODE=sync runs on ONE GPU, colocated (the BENCH's config with
+# training.colocate true and num-gpus-per-node 1, written into the run's serve.yaml; SGLang releases its memory
+# while the actor/critic train, which the sync driver never overlaps with generation); MODE=async keeps the
+# config's two GPUs (GPU 0 trains, GPU 1 serves). Sync only: GPU (0) is the host GPU index; the stack is named
+# reef-sao-stack-gpu<GPU> and publishes Reef on 127.0.0.1:891<GPU> (REEF_PORT), so two sync runs (one per GPU) can
+# share the host. STACK_MEMORY (host RAM cap of the container): 160g async, 120g sync (two fit the 250 GB host).
 # Recorded in RUN_DIR: launch.env (settings, image ID, sha256 of config, drivers and pool; the exit line), serve.yaml,
 # gpu.csv (nvidia-smi every 10 s), driver.log, sidecar.log, records/stream.jsonl, state/ (Reef's stack and reef.log).
 set -euo pipefail
@@ -77,6 +83,20 @@ RUN_DIR=$RUNS_ROOT/$RUN
 CONTAINER=reef-sao-stack   # start_stack.sh's and sidecar.py's default name
 
 case "$MODE" in async) DRIVER=start_stream.py ;; sync) DRIVER=sync_stream.py ;; *) echo "MODE must be async or sync, got $MODE" >&2; exit 1 ;; esac
+if [ "$MODE" = sync ]; then
+  GPU=${GPU:-0}
+  [[ "$GPU" =~ ^[0-9]$ ]] || { echo "GPU must be one host GPU index, got $GPU" >&2; exit 1; }
+  CONTAINER=reef-sao-stack-gpu$GPU
+  REEF_PORT=${REEF_PORT:-$((8910 + GPU))}
+  STACK_GPUS=$GPU
+  STACK_MEMORY=${STACK_MEMORY:-120g}
+else
+  [ -z "${GPU:-}" ] || { echo "MODE=async uses both GPUs; unset GPU" >&2; exit 1; }
+  REEF_PORT=8900   # stream.py's URL; the async mode runs it unchanged
+  STACK_GPUS=
+  STACK_MEMORY=${STACK_MEMORY:-160g}
+fi
+REEF_URL=http://127.0.0.1:$REEF_PORT
 [ -e "$RUN_DIR" ] && { echo "$RUN_DIR exists; pick a new RUN" >&2; exit 1; }
 [ -x "$PY" ] || { echo "missing $PY (scripts/setup_driver_venv.sh)" >&2; exit 1; }
 [ -f "$MODEL_DIR/config.json" ] || { echo "missing model $MODEL_DIR (scripts/make_eosfix_model_dir.sh)" >&2; exit 1; }
@@ -103,8 +123,12 @@ fi
 [ "$MODE" = async ] || [ $((BUDGET % BATCH)) = 0 ] || { echo "MODE=sync needs BUDGET a multiple of BATCH" >&2; exit 1; }
 STEPS=$((BUDGET / BATCH))
 docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER" && docker ps --format '{{.Names}}' | grep -qx "$CONTAINER" \
-  && { echo "$CONTAINER is running; one stack per host" >&2; exit 1; }
-busy=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk '$1 > 1000' | wc -l)
+  && { echo "$CONTAINER is running" >&2; exit 1; }
+if [ "$MODE" = sync ]; then
+  busy=$(nvidia-smi -i "$GPU" --query-gpu=memory.used --format=csv,noheader,nounits | awk '$1 > 1000' | wc -l)
+else
+  busy=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk '$1 > 1000' | wc -l)
+fi
 [ "$busy" = 0 ] || { echo "$busy GPU(s) already hold memory; refusing to start" >&2; exit 1; }
 
 mkdir -p "$RUN_DIR/state" "$RUN_DIR/kept" "$RUN_DIR/records"
@@ -120,9 +144,15 @@ sed -e "s/^    batch-size: [0-9]*/    batch-size: $BATCH/" -e "s/^    global_bat
   "$CFG_SRC" > "$RUN_DIR/state/serve.yaml"
 [ "$(grep -cE "^    (batch-size|global_batch_size): $BATCH( |\$)" "$RUN_DIR/state/serve.yaml")" = 2 ] \
   || { echo "could not set the batch size in serve.yaml" >&2; exit 1; }
+if [ "$MODE" = sync ]; then   # one GPU, colocated: the only two lines that change
+  sed -i -e 's/^  colocate: false/  colocate: true/' -e 's/^    num-gpus-per-node: "2"/    num-gpus-per-node: "1"/' "$RUN_DIR/state/serve.yaml"
+  [ "$(grep -cE '^  colocate: true|^    num-gpus-per-node: "1"' "$RUN_DIR/state/serve.yaml")" = 2 ] \
+    || { echo "could not set the single-GPU colocated layout in serve.yaml" >&2; exit 1; }
+fi
 cp "$RUN_DIR/state/serve.yaml" "$RUN_DIR/serve.yaml"
 {
   echo "date=$(TZ=America/New_York date '+%F %T %Z') host=$(hostname)"
+  echo "layout=$([ "$MODE" = sync ] && echo "1gpu colocated, host GPU $GPU" || echo "2gpu (train GPU 0, serve GPU 1)") container=$CONTAINER reef=$REEF_URL stack_memory=$STACK_MEMORY"
   echo "bench=$BENCH mode=$MODE driver=$DRIVER run=$RUN batch=$BATCH budget=$BUDGET steps=$STEPS epochs=${EPOCHS:-unset} in_flight=$IN_FLIGHT max_tokens=$MAX_TOKENS seed=$SEED ahead=$AHEAD"
   echo "stream=$STREAM scenario=$SCENARIO config=$CFG_SRC"
   echo "image=$IMAGE id=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
@@ -146,7 +176,7 @@ finish() {
   kill "$MONITOR" 2>/dev/null
   docker logs "$CONTAINER" > "$RUN_DIR/docker.log" 2>&1 || true
   # The release chain (each training release with its time and runtime load), for summarize_run.py.
-  curl -sf -m 30 -H "Authorization: Bearer reef-local" http://127.0.0.1:8900/reef/scenarios/$SCENARIO/releases \
+  curl -sf -m 30 -H "Authorization: Bearer reef-local" $REEF_URL/reef/scenarios/$SCENARIO/releases \
     > "$RUN_DIR/releases.json" 2>/dev/null || true
   docker stop "$CONTAINER" > /dev/null 2>&1 && echo "stack stopped $(TZ=America/New_York date '+%F %T %Z')" >> "$RUN_DIR/launch.env"
   # adapters/step_<N>: the layout eval_run_adapters.sh and adapter_check.py read (sidecar: hf_rollout_<N-1>/hf).
@@ -162,16 +192,17 @@ finish() {
 }
 trap finish EXIT
 
+NAME="$CONTAINER" REEF_PORT="$REEF_PORT" STACK_GPUS="$STACK_GPUS" \
 STATE_DIR="$RUN_DIR/state" KEEP_DIR="$RUN_DIR/kept" CFG=/var/lib/reef/serve.yaml IMAGE="$IMAGE" \
-  STACK_NETWORK=private STACK_TE_FA2_SM89_HDIM256=1 STACK_MEMORY=${STACK_MEMORY:-160g} DOCKER_RUNTIME=${DOCKER_RUNTIME-nvidia} \
+  STACK_NETWORK=private STACK_TE_FA2_SM89_HDIM256=1 STACK_MEMORY=$STACK_MEMORY DOCKER_RUNTIME=${DOCKER_RUNTIME-nvidia} \
   NVTE_DEBUG=${NVTE_DEBUG:-1} NVTE_DEBUG_LEVEL=${NVTE_DEBUG_LEVEL:-1} \
   bash "$REPRO/scripts/start_stack.sh" >> "$RUN_DIR/launch.env" 2>&1
 for _ in $(seq 1 240); do
-  curl -sf -m 5 http://127.0.0.1:8900/healthz > /dev/null 2>&1 && break
+  curl -sf -m 5 $REEF_URL/healthz > /dev/null 2>&1 && break
   docker ps --format '{{.Names}}' | grep -qx "$CONTAINER" || { echo "stack exited during startup; see $RUN_DIR/state/reef.log" >> "$RUN_DIR/launch.env"; exit 1; }
   sleep 15
 done
-curl -sf -m 5 http://127.0.0.1:8900/healthz > /dev/null || { echo "reef never became healthy" >> "$RUN_DIR/launch.env"; exit 1; }
+curl -sf -m 5 $REEF_URL/healthz > /dev/null || { echo "reef never became healthy" >> "$RUN_DIR/launch.env"; exit 1; }
 echo "reef healthy $(TZ=America/New_York date '+%F %T %Z')" >> "$RUN_DIR/launch.env"
 
 export PYTHONPATH="$HERE:$REPRO/vendor"
@@ -182,6 +213,7 @@ if [ "$BENCH" = deepcoder ]; then
   export DEEPCODER_GRADE_CONCURRENCY=${DEEPCODER_GRADE_CONCURRENCY:-16} GRADER_MAX_AS_GB=${GRADER_MAX_AS_GB:-16}
 fi
 export SAO_PROGRESS_FILE="$RUN_DIR/progress"
+export REEF_SERVICE_URL="$REEF_URL" SIDECAR_CONTAINER="$CONTAINER"   # drivers (start_stream.py) and sidecar.py
 SIDECAR_HF_DIR="$RUN_DIR/state/checkpoints/hf" SIDECAR_KEEP_DIR="$RUN_DIR/kept" SIDECAR_LOG="$RUN_DIR/sidecar.log" \
   SIDECAR_FULL_EVERY=0 SIDECAR_ADAPTER_EVERY=1 SIDECAR_FINAL_STEP="$STEPS" \
   "$PY" -u "$REPRO/deepcoder/sidecar.py" > "$RUN_DIR/sidecar.stdout" 2>&1 &

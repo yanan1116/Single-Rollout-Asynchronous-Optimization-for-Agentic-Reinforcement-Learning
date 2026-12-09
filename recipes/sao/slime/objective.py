@@ -11,6 +11,7 @@ compare these tensor transcriptions against an independent pure-Python oracle
 
 from __future__ import annotations
 
+import math
 from argparse import Namespace
 from typing import Any
 
@@ -52,6 +53,51 @@ def compute_sao_loss(
     return pg_losses, clipfrac
 
 
+#: Added to the reward standard deviation, so equal rewards give zero PRPO advantages, not a division by zero.
+PRPO_REWARD_STD_EPSILON = 1e-6
+
+
+def compute_ppo_clip_loss(
+    ppo_kl: torch.Tensor,
+    advantages: torch.Tensor,
+    eps_clip: float,
+    eps_clip_high: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """PPO's clipped surrogate ``max(-r A, -clip(r, 1 - eps_clip, 1 + eps_clip_high) A)`` per token (PRPO's loss).
+
+    ``r = exp(-ppo_kl) = p_theta / p_rollout``: the rollout log-probs are the old policy, as for SAO. This is the
+    objective rLLM's PRPO trains with (its GRPO trainer, advantage estimator replaced; clip band 0.2 / 0.28).
+    Returns ``(pg_losses, clipfrac)``, ``clipfrac`` the per-token indicator that the clipped term was taken.
+    """
+    ratio = (-ppo_kl).exp()
+    unclipped = -advantages * ratio
+    clipped = -advantages * ratio.clamp(1.0 - eps_clip, 1.0 + eps_clip_high)
+    pg_losses = torch.maximum(unclipped, clipped)
+    clipfrac = (clipped > unclipped).float()
+    return pg_losses, clipfrac
+
+
+def batch_normalized_advantages(rewards: list[float], epsilon: float = PRPO_REWARD_STD_EPSILON) -> list[float]:
+    """PRPO's advantage per rollout: ``(r_i - mean(r)) / (std(r) + epsilon)`` over the step's batch.
+
+    rLLM's ``calculate_prpo_advantages``, written out here: one rollout per prompt, the other prompts of the batch
+    are the baseline. ``std`` is the population standard deviation, so equal rewards give zero advantages.
+    """
+    if not rewards:
+        raise ValueError("PRPO needs at least one reward in the batch")
+    values = [float(r) for r in rewards]
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError(f"PRPO needs finite rewards, got {values}")
+    mean = sum(values) / len(values)
+    std = math.sqrt(sum((v - mean) ** 2 for v in values) / len(values))
+    return [(v - mean) / (std + epsilon) for v in values]
+
+
+def is_prpo(args: Namespace) -> bool:
+    """``--sao-advantage prpo``: the critic-free PRPO estimator instead of SAO's (default ``gae``)."""
+    return getattr(args, "sao_advantage", "gae") == "prpo"
+
+
 @objective("custom_pg_loss_function_path")
 def sao_loss(
     args: Namespace,
@@ -63,8 +109,12 @@ def sao_loss(
 
     Slime's ``policy_loss_function`` calls ``--custom-pg-loss-function-path``
     with ``(args, ppo_kl, log_probs, advantages)``; the clip bounds ride on
-    ``args`` exactly as they do for the built-in objectives.
+    ``args`` exactly as they do for the built-in objectives. With
+    ``--sao-advantage prpo`` the loss is PPO's clipped surrogate
+    (:func:`compute_ppo_clip_loss`) instead of SAO's DIS.
     """
+    if is_prpo(args):
+        return compute_ppo_clip_loss(ppo_kl, advantages, args.eps_clip, args.eps_clip_high)
     return compute_sao_loss(ppo_kl, log_probs, advantages, args.eps_clip, args.eps_clip_high)
 
 
@@ -160,6 +210,9 @@ def sao_advantages(args: Namespace, rollout_data: dict[str, Any]) -> None:
     ``rollout_data["advantages"]`` and ``rollout_data["returns"]`` in place,
     as ``--custom-advantage-function-path`` requires.
     """
+    if is_prpo(args):
+        prpo_advantages(rollout_data)
+        return
     values = rollout_data.get("values")
     if values is None:
         raise ValueError("sao advantage computation requires critic values in rollout_data")
@@ -199,3 +252,31 @@ def sao_advantages(args: Namespace, rollout_data: dict[str, Any]) -> None:
         returns.append(ret_i)
     rollout_data["advantages"] = advantages
     rollout_data["returns"] = returns
+
+
+def prpo_advantages(rollout_data: dict[str, Any]) -> None:
+    """PRPO (``--sao-advantage prpo``): each rollout's batch-normalized reward on every one of its action tokens.
+
+    No value model: the baseline is the mean reward of the step's batch (:func:`batch_normalized_advantages`).
+    Observation tokens (``action_mask == 0``) get zero advantage, as in SAO's GAE. ``returns`` are set to the
+    advantages because Slime's hook contract requires the key; no critic reads them. The batch statistics need
+    the whole step on this rank, so data parallelism must be 1 (single GPU, or tensor parallelism only).
+    """
+    from megatron.core import mpu
+
+    if mpu.get_data_parallel_world_size() != 1:
+        raise RuntimeError(
+            "--sao-advantage prpo normalizes over the whole step's batch and needs data-parallel size 1, "
+            f"got {mpu.get_data_parallel_world_size()}"
+        )
+    rewards = rollout_data["rewards"]
+    per_rollout = batch_normalized_advantages(list(rewards))
+    action_masks = rollout_data.get("action_masks")
+    kl = rollout_data["kl"]  # set by Slime before this hook: one tensor per rollout, the local response shape
+    advantages: list[torch.Tensor] = []
+    for i, advantage in enumerate(per_rollout):
+        mask = action_masks[i] if action_masks is not None else torch.ones_like(kl[i])
+        advantages.append((mask.to(device=kl[i].device, dtype=torch.float32) * advantage).detach())
+    rollout_data["advantages"] = advantages
+    rollout_data["returns"] = [a.clone() for a in advantages]
+

@@ -67,6 +67,17 @@ Experiment switches (command-line flags, off unless passed; off = the behaviour 
               server stopped and fails at its next model call (InfrastructureFailure, retried). Default 0 =
               no limit. Longest of 8,365 tp2 episodes before 2026-11-06: 1,246 s.
 
+  --group_size G  (user, 2026-12-09: GRPO on AppWorld, G = 8, 4 tasks per step) with --sync: every step runs
+              SAO_BATCH / G tasks G times each, from the same seeded epoch order (one task per G slots), and
+              reports a group only once all G of its rollouts are valid, with each rollout's score replaced by its
+              group-relative advantage (r - mean_g) / (std_g + 1e-6) (population std; all-equal rewards give 0).
+              Pair it with the run config's --sao-advantage grpo, which trains on the reported score as is. A
+              rollout that fails for infrastructure or straddles versions is re-run on the same task; one whose
+              sample is too long is re-run up to SAO_GROUP_MAX_TOO_LONG (default G) times per group, after which
+              the group is abandoned; an ungradable task abandons its group. An abandoned group is never reported
+              and the next task of the order takes its place. records.jsonl keeps the raw reward and adds
+              group, group_rewards and advantage. Default 1 = one rollout per task, unchanged.
+
 Attach mode (with --sync): SAO_START_DONE=N counts N episodes already reported to this scenario by an
 earlier driver, so batch numbering continues from the trained steps (a restarted driver joins the running
 stack, e.g. to switch to --difficulty_sampling between epochs); SAO_BUDGET stays the run's total. Default 0.
@@ -118,6 +129,9 @@ def parse_args() -> argparse.Namespace:
                         help="each episode's AppWorld server in its own memory-capped docker container; default: host process")
     parser.add_argument("--episode_timeout_s", type=float, default=0.0,
                         help="stop an episode's server and fail the episode after this many seconds; default 0 = no limit")
+    parser.add_argument("--group_size", type=int, default=1,
+                        help="GRPO: run each task this many times per step and report group-relative advantages "
+                             "(module docstring; needs --sync); default 1 = off")
     return parser.parse_args()
 
 
@@ -127,6 +141,9 @@ NO_THINK = ARGS.no_think
 DIFFICULTY_SAMPLING = ARGS.difficulty_sampling
 CONTAINER_SERVERS = ARGS.container_servers
 EPISODE_TIMEOUT_S = ARGS.episode_timeout_s
+GROUP_SIZE = ARGS.group_size
+GROUP_MAX_TOO_LONG = int(os.environ.get("SAO_GROUP_MAX_TOO_LONG", str(max(GROUP_SIZE, 1))))
+GROUP_STD_EPSILON = 1e-6  # = recipes/sao/slime/objective.py PRPO_REWARD_STD_EPSILON
 SERVER_IMAGE = os.environ.get("SAO_SERVER_IMAGE", "ubuntu:24.04")
 SERVER_MEMORY = os.environ.get("SAO_SERVER_MEMORY", "16g")
 SERVER_PIDS = int(os.environ.get("SAO_SERVER_PIDS", "4096"))
@@ -430,7 +447,9 @@ def play(client: ReefClient, model: str, task_id: str, position: int) -> Episode
         ports.put(port)
 
 
-def one_episode(client: ReefClient, model: str, task_id: str, position: int) -> dict:
+def one_episode(client: ReefClient, model: str, task_id: str, position: int, group: str | None = None) -> dict:
+    """Play, check and report one episode. With ``group`` (--group_size) nothing is reported or written for a
+    valid episode: it is returned with its Episode under "_episode" for report_group."""
     started = time.time()
     release = serving_release()
     episode = play(client, model, task_id, position)
@@ -466,6 +485,8 @@ def one_episode(client: ReefClient, model: str, task_id: str, position: int) -> 
         "initial_state_sha256": episode.initial_state_sha256,
         "seconds": round(time.time() - started, 1),
     }
+    if group is not None:
+        record["group"] = group
     if not turns:
         raise InfrastructureFailure(f"episode {task_id} ended before its first turn ({episode.stop_reason})")
     if episode.reward is None:
@@ -483,6 +504,9 @@ def one_episode(client: ReefClient, model: str, task_id: str, position: int) -> 
         record.update(dropped="too_long", recorded_at=time.time())
         write_record(record, episode)
         raise SampleTooLong(f"{task_id}: assembled sample of {sample_tokens} tokens > {MAX_SAMPLE_TOKENS}")
+    if group is not None:
+        record["_episode"] = episode
+        return record
     client.report(SCENARIO, {"score": float(episode.reward), "references": record["agent_record_ids"]}, recipe=RECIPE)
     record.update(recorded_at=time.time())
     write_record(record, episode)
@@ -492,6 +516,127 @@ def one_episode(client: ReefClient, model: str, task_id: str, position: int) -> 
         flush=True,
     )
     return record
+
+
+def group_advantages(rewards: list[float]) -> list[float]:
+    """GRPO's advantage per rollout: (r_i - mean) / (std + 1e-6) over the task's group, population std."""
+    mean = sum(rewards) / len(rewards)
+    std = (sum((r - mean) ** 2 for r in rewards) / len(rewards)) ** 0.5
+    return [(r - mean) / (std + GROUP_STD_EPSILON) for r in rewards]
+
+
+def report_group(client: ReefClient, group: str, members: list[dict]) -> None:
+    """Report a complete group: each rollout's score is its group-relative advantage (--sao-advantage grpo)."""
+    rewards = [float(m["reward"]) for m in members]
+    advantages = group_advantages(rewards)
+    for record, advantage in zip(members, advantages, strict=True):
+        episode = record.pop("_episode")
+        client.report(SCENARIO, {"score": advantage, "references": record["agent_record_ids"]}, recipe=RECIPE)
+        record.update(group_rewards=rewards, advantage=advantage, recorded_at=time.time())
+        write_record(record, episode)
+    print(f"[group {group}] rewards={[round(r, 3) for r in rewards]} mean={sum(rewards) / len(rewards):.3f} "
+          f"advantages={[round(a, 2) for a in advantages]}", flush=True)
+
+
+def run_grouped(client: ReefClient, model: str, order: list[str], stream: Iterator[str]) -> int:
+    """--group_size: synchronous steps of SAO_BATCH / G tasks x G rollouts (module docstring). Returns reported."""
+    tasks_per_step = BATCH // GROUP_SIZE
+    order_queue = list(order)
+    done = failures = dropped = abandoned = streak = 0
+    position = 0
+    serial = itertools.count()
+
+    def next_task() -> str:
+        while True:
+            task_id = order_queue.pop(0) if order_queue else next(stream)
+            if task_id not in ungradable:
+                return task_id
+
+    with ThreadPoolExecutor(max_workers=IN_FLIGHT) as pool:
+        while done < BUDGET:
+            step = done // BATCH
+            wait_for_publication(step)  # nothing in flight: the step's groups sample one weight version
+            groups: dict[str, dict] = {}
+            backlog: list[str] = []
+            running: dict[Future, str] = {}
+
+            def open_group() -> None:
+                task_id = next_task()
+                gid = f"{step + 1}:{next(serial)}:{task_id}"
+                groups[gid] = {"task": task_id, "members": [], "too_long": 0, "abandoned": False}
+                backlog.extend([gid] * GROUP_SIZE)
+
+            def abandon(gid: str, why: str) -> None:
+                nonlocal abandoned
+                groups[gid]["abandoned"] = True
+                abandoned += 1
+                print(f"[group {gid}] abandoned ({why}); {len(groups[gid]['members'])} valid rollouts discarded, "
+                      f"next task takes its place", flush=True)
+                open_group()
+
+            for _ in range(tasks_per_step):
+                open_group()
+            reported_groups = 0
+            while reported_groups < tasks_per_step:
+                while backlog and len(running) < IN_FLIGHT:
+                    gid = backlog.pop(0)
+                    if groups[gid]["abandoned"]:
+                        continue
+                    running[pool.submit(one_episode, client, model, groups[gid]["task"], position, gid)] = gid
+                    position += 1
+                if not running:
+                    raise SystemExit(f"step {step + 1}: no rollout in flight with {reported_groups}/{tasks_per_step} groups reported")
+                finished, _ = wait(list(running), return_when=FIRST_COMPLETED)
+                pause = False
+                for future in finished:
+                    gid = running.pop(future)
+                    group = groups[gid]
+                    try:
+                        record = future.result()
+                    except VersionStraddle:
+                        dropped += 1
+                        if not group["abandoned"]:
+                            backlog.append(gid)
+                    except Ungradable as error:
+                        dropped += 1
+                        if not group["abandoned"]:
+                            abandon(gid, f"ungradable: {error}")
+                    except SampleTooLong as error:
+                        dropped += 1
+                        if not group["abandoned"]:
+                            group["too_long"] += 1
+                            if group["too_long"] > GROUP_MAX_TOO_LONG:
+                                abandon(gid, f"{group['too_long']} too-long rollouts > {GROUP_MAX_TOO_LONG}: {error}")
+                            else:
+                                backlog.append(gid)
+                    except (InfrastructureFailure, ReefClientError, OSError, KeyError, IndexError, TypeError) as error:
+                        failures += 1
+                        streak += 1
+                        pause = True
+                        print(f"episode failed: {type(error).__name__}: {error}", flush=True)
+                        if not group["abandoned"]:
+                            backlog.insert(0, gid)
+                    else:
+                        streak = 0
+                        if group["abandoned"]:
+                            continue
+                        group["members"].append(record)
+                        if len(group["members"]) == GROUP_SIZE:
+                            report_group(client, gid, group["members"])
+                            reported_groups += 1
+                            done += GROUP_SIZE
+                if streak >= MAX_FAILURE_STREAK:
+                    raise SystemExit(f"{streak} episodes failed in a row; the serving stack is down")
+                if pause:
+                    time.sleep(FAILURE_PAUSE_S)
+            for future in running:  # rollouts of abandoned groups still running: finish them, never report
+                try:
+                    future.result()
+                except Exception:  # noqa: BLE001
+                    pass
+            print(f"step {step + 1}: {tasks_per_step} groups reported ({done}/{BUDGET} episodes); totals: "
+                  f"{failures} failures, {dropped} dropped rollouts, {abandoned} abandoned groups", flush=True)
+    return done
 
 
 def write_record(record: dict, episode: Episode) -> None:
@@ -586,6 +731,19 @@ def main() -> None:
                if DIFFICULTY_SAMPLING else None)
     if START_DONE and not SYNC_BATCHES:
         raise SystemExit("SAO_START_DONE (attach mode) needs --sync: batch numbering follows the trained steps")
+    if GROUP_SIZE < 1:
+        raise SystemExit(f"--group_size must be >= 1, got {GROUP_SIZE}")
+    if GROUP_SIZE > 1:
+        if not SYNC_BATCHES or DIFFICULTY_SAMPLING or START_DONE:
+            raise SystemExit("--group_size needs --sync, no --difficulty_sampling and SAO_START_DONE 0")
+        if BATCH % GROUP_SIZE or BUDGET % BATCH:
+            raise SystemExit(f"--group_size {GROUP_SIZE}: SAO_BATCH {BATCH} must be a multiple of it and SAO_BUDGET "
+                             f"{BUDGET} a multiple of SAO_BATCH")
+        # One task per group: the order holds BUDGET / G tasks (10 epochs of train90 for 7,200 episodes at G = 8).
+        order = list(itertools.islice(problem_stream(problems), BUDGET // GROUP_SIZE))
+        stream = problem_stream(problems)
+        for _ in range(len(order)):
+            next(stream)
     for port in range(APPWORLD_PORT_BASE, APPWORLD_PORT_BASE + IN_FLIGHT):
         ports.put(port)
     client = ReefClient(SERVICE_URL, token=TOKEN, timeout_s=CALL_TIMEOUT_S)
@@ -597,9 +755,15 @@ def main() -> None:
         f"sync_batches={SYNC_BATCHES}, no_think={NO_THINK}, difficulty_sampling={DIFFICULTY_SAMPLING}, "
         f"start_done={START_DONE}, container_servers={CONTAINER_SERVERS}"
         f"{f' ({SERVER_IMAGE}, memory {SERVER_MEMORY}, pids {SERVER_PIDS})' if CONTAINER_SERVERS else ''}, "
-        f"episode_timeout_s={EPISODE_TIMEOUT_S:g}, prompt_apps={app_count}",
+        f"episode_timeout_s={EPISODE_TIMEOUT_S:g}, prompt_apps={app_count}, group_size={GROUP_SIZE}"
+        f"{f' ({BATCH // GROUP_SIZE} tasks per step, max {GROUP_MAX_TOO_LONG} too-long re-runs per group)' if GROUP_SIZE > 1 else ''}",
         flush=True,
     )
+    if GROUP_SIZE > 1:
+        done = run_grouped(client, model, order, stream)
+        print(f"finished: {done} episodes reported in groups of {GROUP_SIZE}", flush=True)
+        wait_for_training(done // BATCH)
+        return
     if sampler is not None:
         seeded = sum(len(v) for v in sampler.rewards.values())
         print(f"difficulty: {seeded} history rewards from {len(DIFFICULTY_HISTORY)} file(s), window={DIFFICULTY_WINDOW}, "

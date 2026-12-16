@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
-# SAO on a single-turn benchmark: BENCH=math (default; DeepMath training problems, AIME 2024 + 2025 test with
+# ALGO=sao|prpo selects the method (user, 2026-12-04; default sao, the behavior of the earlier launch.sh):
+#   ALGO=prpo MODE=sync GPU=0 RUN=... bash math/launch.sh        (BENCH=deepcoder for DeepCoder)
+# This file was launch.sh.algo-pending until 2026-12-09, when no run executed the earlier launch.sh any more.
+#
+# SAO or PRPO on a single-turn benchmark: BENCH=math (default; DeepMath training problems, AIME 2024 + 2025 test with
 # eval_run_adapters.sh) or BENCH=deepcoder (set by deepcoder/launch.sh, the DeepCoder entry point; see the BENCH
 # block below). MODE=async|sync selects the driver, and nothing else differs between the two modes.
 #
@@ -21,7 +25,29 @@
 # copier (deepcoder/sidecar.py, which also writes the progress file the async pacer reads) run on the host with
 # exp_scripts/.venv-driver (scripts/setup_driver_venv.sh). Every step's adapter is kept: RUN_DIR/adapters/step_<N>.
 #
-# Settings (environment): MODE, RUN (required); BENCH (math); BATCH (64), EPOCHS (sets BUDGET = EPOCHS x pool rows,
+# ALGO=sao|prpo selects the method (default sao, exactly the earlier behavior). prpo: rLLM's critic-free PRPO, the
+# run's serve.yaml is the BENCH's SAO config passed through scripts/prpo_config.py (no critic, no warm-up,
+# --sao-advantage prpo, PPO clip 0.2/0.28; everything else equal) and the stack mounts this checkout's
+# recipes/sao/slime files (STACK_SAO_RECIPE=1), which implement the switch. The rest of the launch is shared.
+# ALGO=grpo (user 2026-12-11; BENCH=deepcoder MODE=sync only): GRPO. The PRPO config with --sao-advantage grpo
+# (scripts/prpo_config.py --advantage grpo); sync_stream.py runs BATCH / G problems G times each per step
+# (GROUP_SIZE_GRPO = G, default 8) and reports each rollout's group-normalized advantage as its score. BUDGET counts
+# rollouts (DeepCoder default: one epoch's 24,256 = 379 steps of 64, the same rollouts as the SAO/PRPO runs).
+# LAYOUT=1gpu|tp2 (MODE=sync; default 1gpu, the earlier behavior): tp2 runs the stack on both GPUs, colocated, with
+# the actor TP2 + sequence parallel and one SGLang engine per GPU (configs/serve-appworld-qwen35-tp2.yaml's layout;
+# five config lines change); container reef-sao-stack on 127.0.0.1:8900.
+#   ALGO=grpo LAYOUT=tp2 MODE=sync RUN=grpo-tp2-e1-b64 bash deepcoder/launch.sh
+# RESUME_FROM=<crashed run directory> RESUME_STEP=<N> (MODE=sync only; unset: a normal start) continues a crashed
+# run as a new run: the crashed run's actor adapter slot (state/checkpoints/megatron/reef_adapter_slots: LoRA weights,
+# fp32 main parameters, Adam moments and schedule position, saved after every step) is copied into the new run, and
+# Reef restores it on the first scenario activation; the driver is math/sync_stream_resume.py, which skips the first N
+# batches of the seeded problem order. BUDGET is the crashed run's budget minus N x BATCH. The critic is not kept by
+# the adapter-only checkpoints, so it starts cold and the config's critic-only warm-up runs again on the first batches.
+# The launch refuses a slot that is not the one after step N (its schedule position must be (N - warm-up) x BATCH).
+# Trainer memory (unset: the config's values): TRAIN_MAX_TOKENS_PER_GPU (max-tokens-per-gpu, the token cap of a
+# packed micro-batch) and LOGPROBS_CHUNK_SIZE (log-probs-chunk-size, tokens per chunk of the log-prob softmax). Both
+# change only how the trainer splits its work, not the loss (slime averages per sample over the global batch).
+# Settings (environment): MODE, RUN (required); ALGO (sao); BENCH (math); BATCH (64), EPOCHS (sets BUDGET = EPOCHS x pool rows,
 # rounded down to a multiple of BATCH: the last partial batch would never train) or BUDGET (math 3200; deepcoder
 # one epoch), IN_FLIGHT (BATCH), MAX_TOKENS (math 6144, deepcoder 12288), SEED (0), AHEAD (1), POOL (the BENCH's
 # training pool), IMAGE (reef:sao-76fb540e), RUNS_ROOT (/works/yanan/sao-<BENCH>/runs), MODEL_DIR (the eosfix
@@ -39,6 +65,18 @@ set -euo pipefail
 MODE=${MODE:?MODE=async|sync}
 RUN=${RUN:?RUN=<run name>}
 BENCH=${BENCH:-math}
+ALGO=${ALGO:-sao}
+case "$ALGO" in sao|prpo|grpo) ;; *) echo "ALGO must be sao, prpo or grpo, got $ALGO" >&2; exit 1 ;; esac
+LAYOUT=${LAYOUT:-1gpu}
+case "$LAYOUT" in 1gpu|tp2) ;; *) echo "LAYOUT must be 1gpu or tp2, got $LAYOUT" >&2; exit 1 ;; esac
+GROUP_SIZE=1
+if [ "$ALGO" = grpo ]; then
+  [ "$BENCH" = deepcoder ] && [ "$MODE" = sync ] || { echo "ALGO=grpo needs BENCH=deepcoder MODE=sync" >&2; exit 1; }
+  [ -z "${RESUME_FROM-}" ] || { echo "ALGO=grpo cannot resume" >&2; exit 1; }
+  GROUP_SIZE=${GROUP_SIZE_GRPO:-8}
+  [[ "$GROUP_SIZE" =~ ^[2-9]$|^[1-9][0-9]+$ ]] || { echo "GROUP_SIZE_GRPO must be an integer >= 2, got $GROUP_SIZE" >&2; exit 1; }
+fi
+[ "$LAYOUT" = 1gpu ] || [ "$MODE" = sync ] || { echo "LAYOUT=tp2 is colocated: MODE must be sync" >&2; exit 1; }
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPRO="$(cd "$HERE/.." && pwd)"
 # Everything that differs between the benchmarks. The stream file runs under start_stream.py / sync_stream.py
@@ -83,7 +121,12 @@ RUN_DIR=$RUNS_ROOT/$RUN
 CONTAINER=reef-sao-stack   # start_stack.sh's and sidecar.py's default name
 
 case "$MODE" in async) DRIVER=start_stream.py ;; sync) DRIVER=sync_stream.py ;; *) echo "MODE must be async or sync, got $MODE" >&2; exit 1 ;; esac
-if [ "$MODE" = sync ]; then
+if [ "$LAYOUT" = tp2 ]; then   # both GPUs, colocated: one stack per host
+  [ -z "${GPU:-}" ] || { echo "LAYOUT=tp2 uses both GPUs; unset GPU" >&2; exit 1; }
+  REEF_PORT=8900
+  STACK_GPUS=
+  STACK_MEMORY=${STACK_MEMORY:-160g}
+elif [ "$MODE" = sync ]; then
   GPU=${GPU:-0}
   [[ "$GPU" =~ ^[0-9]$ ]] || { echo "GPU must be one host GPU index, got $GPU" >&2; exit 1; }
   CONTAINER=reef-sao-stack-gpu$GPU
@@ -121,10 +164,26 @@ if [ "$BENCH" = deepcoder ]; then
   done
 fi
 [ "$MODE" = async ] || [ $((BUDGET % BATCH)) = 0 ] || { echo "MODE=sync needs BUDGET a multiple of BATCH" >&2; exit 1; }
+[ $((BATCH % GROUP_SIZE)) = 0 ] || { echo "BATCH $BATCH must be a multiple of the group size $GROUP_SIZE" >&2; exit 1; }
+RESUME_FROM=${RESUME_FROM-}
+RESUME_STEP=${RESUME_STEP-}
+if [ -n "$RESUME_FROM" ]; then
+  [ "$MODE" = sync ] || { echo "RESUME_FROM is for MODE=sync only" >&2; exit 1; }
+  [[ "$RESUME_STEP" =~ ^[1-9][0-9]*$ ]] || { echo "RESUME_FROM needs RESUME_STEP=<steps the crashed run trained>" >&2; exit 1; }
+  RESUME_SLOT=$RESUME_FROM/state/checkpoints/megatron/reef_adapter_slots/$(printf %s "$SCENARIO" | base64 | tr '+/' '-_' | tr -d '=\n')
+  [ -s "$RESUME_SLOT/rank_00000.pt" ] || { echo "no adapter slot for scenario $SCENARIO in $RESUME_FROM" >&2; exit 1; }
+  [ -d "$RESUME_FROM/kept/adapters/hf_rollout_$(printf %05d $((RESUME_STEP - 1)))" ] \
+    || { echo "$RESUME_FROM did not keep step $RESUME_STEP" >&2; exit 1; }
+  [ ! -e "$RESUME_FROM/kept/adapters/hf_rollout_$(printf %05d "$RESUME_STEP")" ] \
+    || { echo "$RESUME_FROM kept a step after $RESUME_STEP; its slot is not step $RESUME_STEP's" >&2; exit 1; }
+  [ $((RESUME_STEP * BATCH)) -lt "$BUDGET" ] || { echo "RESUME_STEP $RESUME_STEP leaves nothing of BUDGET $BUDGET" >&2; exit 1; }
+  BUDGET=$((BUDGET - RESUME_STEP * BATCH))
+  DRIVER=sync_stream_resume.py
+fi
 STEPS=$((BUDGET / BATCH))
 docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER" && docker ps --format '{{.Names}}' | grep -qx "$CONTAINER" \
   && { echo "$CONTAINER is running" >&2; exit 1; }
-if [ "$MODE" = sync ]; then
+if [ "$MODE" = sync ] && [ "$LAYOUT" = 1gpu ]; then
   busy=$(nvidia-smi -i "$GPU" --query-gpu=memory.used --format=csv,noheader,nounits | awk '$1 > 1000' | wc -l)
 else
   busy=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk '$1 > 1000' | wc -l)
@@ -144,15 +203,53 @@ sed -e "s/^    batch-size: [0-9]*/    batch-size: $BATCH/" -e "s/^    global_bat
   "$CFG_SRC" > "$RUN_DIR/state/serve.yaml"
 [ "$(grep -cE "^    (batch-size|global_batch_size): $BATCH( |\$)" "$RUN_DIR/state/serve.yaml")" = 2 ] \
   || { echo "could not set the batch size in serve.yaml" >&2; exit 1; }
-if [ "$MODE" = sync ]; then   # one GPU, colocated: the only two lines that change
+if [ "$LAYOUT" = tp2 ]; then   # both GPUs, colocated: actor TP2 + sequence parallel, one SGLang engine per GPU
+  # (the layout of configs/serve-appworld-qwen35-tp2.yaml; user 2026-12-11: DeepCoder GRPO on two GPUs)
+  sed -i -e 's/^  colocate: false/  colocate: true/' -e 's/^  num-gpus: "1"/  num-gpus: "2"/' \
+    -e 's/^    actor-num-gpus-per-node: "1"/    actor-num-gpus-per-node: "2"/' \
+    -e 's/^    tensor-model-parallel-size: "1"/    tensor-model-parallel-size: "2"\n    sequence-parallel: true/' "$RUN_DIR/state/serve.yaml"
+  [ "$(grep -cE '^  colocate: true|^  num-gpus: "2"|^    actor-num-gpus-per-node: "2"|^    num-gpus-per-node: "2"|^    tensor-model-parallel-size: "2"|^    sequence-parallel: true' "$RUN_DIR/state/serve.yaml")" = 6 ] \
+    || { echo "could not set the tp2 colocated layout in serve.yaml" >&2; exit 1; }
+elif [ "$MODE" = sync ]; then   # one GPU, colocated: the only two lines that change
   sed -i -e 's/^  colocate: false/  colocate: true/' -e 's/^    num-gpus-per-node: "2"/    num-gpus-per-node: "1"/' "$RUN_DIR/state/serve.yaml"
   [ "$(grep -cE '^  colocate: true|^    num-gpus-per-node: "1"' "$RUN_DIR/state/serve.yaml")" = 2 ] \
     || { echo "could not set the single-GPU colocated layout in serve.yaml" >&2; exit 1; }
 fi
+if [ "$ALGO" = prpo ]; then   # the PRPO twin of the config; it fails unless every edit applies exactly once
+  python3 "$REPRO/scripts/prpo_config.py" "$RUN_DIR/state/serve.yaml" || { echo "could not write the PRPO config" >&2; exit 1; }
+  STACK_SAO_RECIPE=1   # the switch lives in this checkout's recipes/sao/slime, mounted over the image's
+elif [ "$ALGO" = grpo ]; then   # the PRPO config with --sao-advantage grpo; the driver reports group advantages
+  python3 "$REPRO/scripts/prpo_config.py" "$RUN_DIR/state/serve.yaml" --advantage grpo || { echo "could not write the GRPO config" >&2; exit 1; }
+  STACK_SAO_RECIPE=1
+else
+  STACK_SAO_RECIPE=0   # SAO: the image's recipe, as every earlier run
+fi
+for setting in "max-tokens-per-gpu=${TRAIN_MAX_TOKENS_PER_GPU-}" "log-probs-chunk-size=${LOGPROBS_CHUNK_SIZE-}"; do
+  key=${setting%%=*} value=${setting#*=}
+  [ -n "$value" ] || continue
+  [[ "$value" =~ ^[1-9][0-9]*$ ]] || { echo "$key must be a positive integer, got $value" >&2; exit 1; }
+  [ "$(grep -cE "^    $key: \"[0-9]+\"" "$RUN_DIR/state/serve.yaml")" = 1 ] || { echo "serve.yaml has no single $key line" >&2; exit 1; }
+  sed -i -E "s/^    $key: \"[0-9]+\"/    $key: \"$value\"/" "$RUN_DIR/state/serve.yaml"
+done
+if [ -n "$RESUME_FROM" ]; then
+  # The slot must be the one written after step RESUME_STEP: the actor's schedule counts samples of actor steps only
+  # (not of the critic-only warm-up steps), as the crashed run's config set them.
+  warmup=$(grep -m1 -E '^\s+num-critic-only-steps:' "$RESUME_FROM/serve.yaml" | tr -dc '0-9')
+  crashed_batch=$(grep -m1 -E '^    batch-size:' "$RESUME_FROM/serve.yaml" | tr -dc '0-9')
+  slot_samples=$(docker run --rm -v "$RESUME_SLOT:/slot:ro" --entrypoint python "$IMAGE" -c \
+    "import torch; print(torch.load('/slot/rank_00000.pt', map_location='cpu', weights_only=False)['schedule']['num_steps'])")
+  [ "$slot_samples" = $(((RESUME_STEP - ${warmup:-0}) * crashed_batch)) ] \
+    || { echo "the slot's schedule is at $slot_samples samples, not step $RESUME_STEP's" >&2; exit 1; }
+  mkdir -p "$RUN_DIR/state/checkpoints/megatron/reef_adapter_slots"
+  cp -r "$RESUME_SLOT" "$RUN_DIR/state/checkpoints/megatron/reef_adapter_slots/"
+fi
 cp "$RUN_DIR/state/serve.yaml" "$RUN_DIR/serve.yaml"
 {
   echo "date=$(TZ=America/New_York date '+%F %T %Z') host=$(hostname)"
-  echo "layout=$([ "$MODE" = sync ] && echo "1gpu colocated, host GPU $GPU" || echo "2gpu (train GPU 0, serve GPU 1)") container=$CONTAINER reef=$REEF_URL stack_memory=$STACK_MEMORY"
+  echo "layout=$(if [ "$LAYOUT" = tp2 ]; then echo "tp2 colocated, both GPUs"; elif [ "$MODE" = sync ]; then echo "1gpu colocated, host GPU $GPU"; else echo "2gpu (train GPU 0, serve GPU 1)"; fi) container=$CONTAINER reef=$REEF_URL stack_memory=$STACK_MEMORY"
+  echo "algo=$ALGO group_size=$GROUP_SIZE problems_per_step=$((BATCH / GROUP_SIZE)) recipe_mount=$STACK_SAO_RECIPE train_max_tokens_per_gpu=${TRAIN_MAX_TOKENS_PER_GPU:-config} logprobs_chunk_size=${LOGPROBS_CHUNK_SIZE:-config}"
+  [ -z "$RESUME_FROM" ] || echo "resume_from=$RESUME_FROM resume_step=$RESUME_STEP slot_samples=$slot_samples" \
+    "slot sha256=$(sha256sum < "$RESUME_SLOT/rank_00000.pt" | cut -c1-16) skip_batches=$RESUME_STEP"
   echo "bench=$BENCH mode=$MODE driver=$DRIVER run=$RUN batch=$BATCH budget=$BUDGET steps=$STEPS epochs=${EPOCHS:-unset} in_flight=$IN_FLIGHT max_tokens=$MAX_TOKENS seed=$SEED ahead=$AHEAD"
   echo "stream=$STREAM scenario=$SCENARIO config=$CFG_SRC"
   echo "image=$IMAGE id=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
@@ -162,8 +259,11 @@ cp "$RUN_DIR/state/serve.yaml" "$RUN_DIR/serve.yaml"
       "grade_concurrency=${DEEPCODER_GRADE_CONCURRENCY:-16} grader_max_as_gb=${GRADER_MAX_AS_GB:-16}"
   fi
   # SOURCES is a whitespace-separated list of paths without spaces; word splitting is intended.
-  (cd "$REPRO/.." && sha256sum exp_scripts/math/start_stream.py exp_scripts/math/sync_stream.py exp_scripts/math/launch.sh \
-    $SOURCES exp_scripts/scripts/start_stack.sh exp_scripts/deepcoder/sidecar.py | cut -c1-16,65-)
+  (cd "$REPRO/.." && sha256sum exp_scripts/math/start_stream.py exp_scripts/math/sync_stream.py "exp_scripts/math/$(basename "$0")" \
+    $SOURCES exp_scripts/scripts/start_stack.sh exp_scripts/deepcoder/sidecar.py \
+    $([ "$ALGO" != sao ] && echo exp_scripts/scripts/prpo_config.py recipes/sao/slime/__init__.py recipes/sao/slime/objective.py) \
+    $([ -n "$RESUME_FROM" ] && echo exp_scripts/math/sync_stream_resume.py) \
+    | cut -c1-16,65-)
   echo "serve.yaml sha256=$(sha256sum < "$RUN_DIR/serve.yaml" | cut -c1-16)"
 } > "$RUN_DIR/launch.env"
 
@@ -194,7 +294,7 @@ trap finish EXIT
 
 NAME="$CONTAINER" REEF_PORT="$REEF_PORT" STACK_GPUS="$STACK_GPUS" \
 STATE_DIR="$RUN_DIR/state" KEEP_DIR="$RUN_DIR/kept" CFG=/var/lib/reef/serve.yaml IMAGE="$IMAGE" \
-  STACK_NETWORK=private STACK_TE_FA2_SM89_HDIM256=1 STACK_MEMORY=$STACK_MEMORY DOCKER_RUNTIME=${DOCKER_RUNTIME-nvidia} \
+  STACK_NETWORK=private STACK_TE_FA2_SM89_HDIM256=1 STACK_SAO_RECIPE=$STACK_SAO_RECIPE STACK_MEMORY=$STACK_MEMORY DOCKER_RUNTIME=${DOCKER_RUNTIME-nvidia} \
   NVTE_DEBUG=${NVTE_DEBUG:-1} NVTE_DEBUG_LEVEL=${NVTE_DEBUG_LEVEL:-1} \
   bash "$REPRO/scripts/start_stack.sh" >> "$RUN_DIR/launch.env" 2>&1
 for _ in $(seq 1 240); do
@@ -220,7 +320,7 @@ SIDECAR_HF_DIR="$RUN_DIR/state/checkpoints/hf" SIDECAR_KEEP_DIR="$RUN_DIR/kept" 
 SIDECAR=$!
 
 SAO_PROBLEMS="$POOL" SAO_BATCH="$BATCH" SAO_BUDGET="$BUDGET" SAO_IN_FLIGHT="$IN_FLIGHT" SAO_MAX_TOKENS="$MAX_TOKENS" \
-  SAO_SEED="$SEED" SAO_AHEAD="$AHEAD" SAO_RECORDS_PATH="$RUN_DIR/records/stream.jsonl" \
+  SAO_SEED="$SEED" SAO_AHEAD="$AHEAD" SAO_RECORDS_PATH="$RUN_DIR/records/stream.jsonl" SAO_SKIP_BATCHES="${RESUME_STEP:-0}" SAO_GROUP_SIZE="$GROUP_SIZE" \
   "$PY" -u "$HERE/$DRIVER" > "$RUN_DIR/driver.log" 2>&1
 echo "driver exited 0 $(TZ=America/New_York date '+%F %T %Z')" >> "$RUN_DIR/launch.env"
 # Give the copier time to keep the last step's adapter before the stack stops.

@@ -13,6 +13,8 @@
      - every ADAPTER_EVERY-th step's LoRA adapter (127 MB) -> KEEP/adapters/hf_rollout_NNNNN
      - every FULL_EVERY-th step's full bundle (16.3 GB)   -> KEEP/full/step_NNN/{hf,actor,critic}
      - FINAL_STEP (if set) gets both, so the last step is kept off-cadence
+     - ADAPTER_STEPS (comma list, optional; user 2026-12-09: AppWorld GRPO keeps one adapter per epoch) replaces
+       ADAPTER_EVERY: exactly those steps' adapters (plus FINAL_STEP) are kept
    SIDECAR_FULL_EVERY=0 keeps adapters only: with the backend's adapter-only
    checkpoints (--reef-checkpoint-adapter-only) there is no Megatron state to copy.
    KEEP is outside the managed tree (inside it, the checkpoint preflight rejects
@@ -45,6 +47,7 @@ KEEP_DIR = Path(os.environ["SIDECAR_KEEP_DIR"])        # outside the checkpoint 
 CONTAINER = os.environ.get("SIDECAR_CONTAINER", "reef-sao-stack")
 FULL_EVERY = int(os.environ.get("SIDECAR_FULL_EVERY", "10"))   # 0 = never (adapter-only checkpoints)
 ADAPTER_EVERY = int(os.environ.get("SIDECAR_ADAPTER_EVERY", "1"))   # 1 = every step
+ADAPTER_STEPS = {int(x) for x in os.environ.get("SIDECAR_ADAPTER_STEPS", "").split(",") if x.strip()}  # replaces EVERY
 FINAL_STEP = int(os.environ.get("SIDECAR_FINAL_STEP", "0"))          # also keep this step (0 = none)
 C_CKPT = "/var/lib/reef/checkpoints"                    # the same trees, as the container sees them
 C_KEEP = "/var/lib/reef-kept"
@@ -105,7 +108,8 @@ def mirror_checkpoints(kept_adapters: set[int], kept_full: set[int]) -> None:
             continue                                   # adapter still being written
         step = rid + 1
         keep_step = step == FINAL_STEP
-        if rid not in kept_adapters and (step % ADAPTER_EVERY == 0 or keep_step):
+        on_cadence = step in ADAPTER_STEPS if ADAPTER_STEPS else step % ADAPTER_EVERY == 0
+        if rid not in kept_adapters and (on_cadence or keep_step):
             dest = f"{C_KEEP}/adapters/hf_rollout_{rid:05d}"
             if (KEEP_DIR / "adapters" / f"hf_rollout_{rid:05d}").exists():
                 kept_adapters.add(rid)

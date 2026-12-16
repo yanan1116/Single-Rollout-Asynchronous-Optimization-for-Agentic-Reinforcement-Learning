@@ -98,6 +98,11 @@ def is_prpo(args: Namespace) -> bool:
     return getattr(args, "sao_advantage", "gae") == "prpo"
 
 
+def is_critic_free(args: Namespace) -> bool:
+    """``--sao-advantage prpo`` or ``grpo``: no value model, PPO's clipped surrogate (:func:`compute_ppo_clip_loss`)."""
+    return getattr(args, "sao_advantage", "gae") in ("prpo", "grpo")
+
+
 @objective("custom_pg_loss_function_path")
 def sao_loss(
     args: Namespace,
@@ -110,10 +115,10 @@ def sao_loss(
     Slime's ``policy_loss_function`` calls ``--custom-pg-loss-function-path``
     with ``(args, ppo_kl, log_probs, advantages)``; the clip bounds ride on
     ``args`` exactly as they do for the built-in objectives. With
-    ``--sao-advantage prpo`` the loss is PPO's clipped surrogate
+    ``--sao-advantage prpo`` or ``grpo`` the loss is PPO's clipped surrogate
     (:func:`compute_ppo_clip_loss`) instead of SAO's DIS.
     """
-    if is_prpo(args):
+    if is_critic_free(args):
         return compute_ppo_clip_loss(ppo_kl, advantages, args.eps_clip, args.eps_clip_high)
     return compute_sao_loss(ppo_kl, log_probs, advantages, args.eps_clip, args.eps_clip_high)
 
@@ -213,6 +218,9 @@ def sao_advantages(args: Namespace, rollout_data: dict[str, Any]) -> None:
     if is_prpo(args):
         prpo_advantages(rollout_data)
         return
+    if getattr(args, "sao_advantage", "gae") == "grpo":
+        reported_advantages(rollout_data)
+        return
     values = rollout_data.get("values")
     if values is None:
         raise ValueError("sao advantage computation requires critic values in rollout_data")
@@ -280,3 +288,25 @@ def prpo_advantages(rollout_data: dict[str, Any]) -> None:
     rollout_data["advantages"] = advantages
     rollout_data["returns"] = [a.clone() for a in advantages]
 
+
+def reported_advantages(rollout_data: dict[str, Any]) -> None:
+    """GRPO (``--sao-advantage grpo``): each rollout's reported score IS its advantage, on every action token.
+
+    The driver runs every task G times in one step and reports each rollout's group-relative advantage
+    ``(r_i - mean_g(r)) / (std_g(r) + 1e-6)`` as the score (exp_scripts/appworld/stream_appworld.py --group_size):
+    Reef carries no group key to this hook and orders a step's samples by arrival, so the grouping is done where
+    the groups are known. Here nothing is normalized again. Observation tokens get zero advantage, as in PRPO;
+    ``returns`` mirror the advantages (no critic reads them). Per rollout, so any data-parallel split is fine.
+    """
+    rewards = rollout_data["rewards"]
+    values = [float(r) for r in rewards]
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError(f"GRPO needs finite reported advantages, got {values}")
+    action_masks = rollout_data.get("action_masks")
+    kl = rollout_data["kl"]  # set by Slime before this hook: one tensor per rollout, the local response shape
+    advantages: list[torch.Tensor] = []
+    for i, advantage in enumerate(values):
+        mask = action_masks[i] if action_masks is not None else torch.ones_like(kl[i])
+        advantages.append((mask.to(device=kl[i].device, dtype=torch.float32) * advantage).detach())
+    rollout_data["advantages"] = advantages
+    rollout_data["returns"] = [a.clone() for a in advantages]

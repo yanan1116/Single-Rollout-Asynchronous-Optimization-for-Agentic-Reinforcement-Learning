@@ -28,7 +28,9 @@ DEFAULT_ECHO_SPAN = "tool"
 ECHO_SPANS = ("tool", "all")
 # --sao-advantage: "gae" is SAO (value model + skip-observation GAE + DIS loss); "prpo" is rLLM's critic-free PRPO
 # (batch-normalized reward per rollout + PPO's clipped surrogate), an off-by-default switch (user, 2026-12-04).
-ADVANTAGE_ESTIMATORS = ("gae", "prpo")
+# "grpo" (user, 2026-12-09): critic-free like prpo, but the reported score already is the rollout's group-relative
+# advantage (the driver runs each task G times per step and normalizes within the group); PPO's clipped surrogate.
+ADVANTAGE_ESTIMATORS = ("gae", "prpo", "grpo")
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,7 @@ class SaoSettings:
     echo_target_ratio: float = 0.0
     echo_ema: float = 0.9
     # "prpo": no critic; advantage (r - mean(r)) / (std(r) + 1e-6) over the step's batch; PPO clipped loss.
+    # "grpo": no critic; advantage = the reported score (the driver's group-normalized reward); PPO clipped loss.
     advantage: str = "gae"
 
 
@@ -115,7 +118,7 @@ class SaoAlgorithm(SlimeAlgorithm):
         advantage = getattr(args, "sao_advantage", "gae")
         if advantage not in ADVANTAGE_ESTIMATORS:
             raise RuntimeError(f"{source} requires --sao-advantage in {ADVANTAGE_ESTIMATORS}, got {advantage!r}")
-        if advantage == "prpo":
+        if advantage in ("prpo", "grpo"):
             self._validate_prpo_args(args, source)
             return
         if not getattr(args, "use_critic", False):
@@ -189,7 +192,8 @@ class SaoAlgorithm(SlimeAlgorithm):
                 )
 
     def _validate_prpo_args(self, args: Namespace, source: str) -> None:
-        """``--sao-advantage prpo``: critic-free, every step trains the actor, plain PPO clip band, nothing SAO-only."""
+        """``--sao-advantage prpo``/``grpo``: critic-free, every step trains the actor, plain PPO clip band, nothing
+        SAO-only. The messages name prpo; grpo has the same requirements."""
         if getattr(args, "use_critic", False):
             raise RuntimeError(f"{source}: --sao-advantage prpo has no value model; drop --use-critic")
         if getattr(args, "num_critic_only_steps", 0):
@@ -287,7 +291,8 @@ class SaoAlgorithm(SlimeAlgorithm):
                 "Advantage estimator. 'gae' (default): SAO, value model + skip-observation GAE + DIS loss. "
                 "'prpo': rLLM's critic-free PRPO, each rollout's advantage is its reward normalized over the step's "
                 "batch, (r - mean) / (std + 1e-6), trained with PPO's clipped surrogate; needs no --use-critic and "
-                "--num-critic-only-steps 0."
+                "--num-critic-only-steps 0. 'grpo': critic-free like prpo, the reported score is used as the "
+                "advantage as is (the driver reports each rollout's group-normalized reward), PPO's clipped surrogate."
             ),
         )
         options, remaining = parser.parse_known_args(list(arguments))
@@ -349,9 +354,9 @@ class SaoAlgorithm(SlimeAlgorithm):
         return bound
 
     def train(self, rollout_id, refs, *, actor_group, critic_group, resolve):
-        if self._advantage == "prpo":
+        if self._advantage in ("prpo", "grpo"):
             if critic_group is not None:
-                raise RuntimeError("--sao-advantage prpo has no value model, but the bridge was booted with one")
+                raise RuntimeError(f"--sao-advantage {self._advantage} has no value model, but the bridge was booted with one")
             actor_results = list(resolve(actor_group.async_train(rollout_id, refs)) or ())
             return TrainResult(actor_results, {"sao/critic_updates": 0, "sao/actor_trained": 1})
         if critic_group is None:

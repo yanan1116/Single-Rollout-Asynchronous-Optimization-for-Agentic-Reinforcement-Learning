@@ -21,6 +21,7 @@ from recipes.sao.slime.objective import (  # noqa: E402
     batch_normalized_advantages,
     compute_ppo_clip_loss,
     prpo_advantages,
+    reported_advantages,
     sao_advantages,
     sao_loss,
 )
@@ -149,7 +150,9 @@ def test_parse_and_apply_the_switch() -> None:
     algo.apply_driver_options(args, settings)
     assert args.sao_advantage == "prpo"
     with pytest.raises(SystemExit):
-        algo.parse_specific_options(["--sao-advantage", "grpo"])
+        algo.parse_specific_options(["--sao-advantage", "bogus"])
+    grpo, _ = algo.parse_specific_options(["--sao-advantage", "grpo"])
+    assert grpo.advantage == "grpo"
 
 
 def prpo_args(**overrides) -> Namespace:
@@ -217,3 +220,36 @@ def test_prpo_trains_only_the_actor_every_step_even_with_a_warmup_configured() -
 def test_default_bind_is_sao() -> None:
     assert SaoAlgorithm().bind(SaoSettings())._advantage == "gae"
     assert SaoAlgorithm().bind(None)._advantage == "gae"
+
+
+# --- GRPO (--sao-advantage grpo): the reported score is the driver's group-normalized advantage ---
+
+
+def test_grpo_uses_the_reported_scores_as_advantages_without_renormalizing() -> None:
+    reported = [1.2, -0.8, 0.0]  # already group-normalized by the driver; NOT batch-normalized again
+    masks = [torch.tensor([1, 0, 1]), torch.tensor([1, 1]), torch.tensor([0, 1])]
+    data = {"rewards": reported, "action_masks": masks, "kl": [torch.zeros(len(m)) for m in masks]}
+    reported_advantages(data)
+    for adv, ret, mask, a in zip(data["advantages"], data["returns"], masks, reported, strict=True):
+        assert adv.dtype == torch.float32
+        assert adv.tolist() == pytest.approx((mask.float() * a).tolist())
+        assert ret.tolist() == adv.tolist()
+
+
+def test_grpo_needs_no_data_parallel_restriction_and_rejects_non_finite(fake_mpu) -> None:
+    fake_mpu["dp"] = 2
+    data = {"rewards": [0.5], "kl": [torch.zeros(2)]}
+    sao_advantages(Namespace(sao_advantage="grpo"), data)
+    assert data["advantages"][0].tolist() == pytest.approx([0.5, 0.5])
+    with pytest.raises(ValueError, match="finite"):
+        reported_advantages({"rewards": [math.inf], "kl": [torch.zeros(1)]})
+
+
+def test_grpo_trains_with_the_ppo_clip_loss_and_validates_like_prpo() -> None:
+    ppo_kl = torch.tensor([0.0, -0.4])
+    adv = torch.tensor([1.0, -1.0])
+    grpo = sao_loss(Namespace(sao_advantage="grpo", eps_clip=0.2, eps_clip_high=0.28), ppo_kl, torch.zeros(2), adv)
+    assert grpo[0].tolist() == pytest.approx(compute_ppo_clip_loss(ppo_kl, adv, 0.2, 0.28)[0].tolist())
+    SaoAlgorithm().validate_specific_args(prpo_args(sao_advantage="grpo"), "test")
+    with pytest.raises(RuntimeError, match="drop --use-critic"):
+        SaoAlgorithm().validate_specific_args(prpo_args(sao_advantage="grpo", use_critic=True), "test")

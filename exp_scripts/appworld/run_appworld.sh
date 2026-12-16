@@ -98,6 +98,7 @@ export SIDECAR_LOG="$OUT/sidecar.log"
 export SIDECAR_ADAPTER_EVERY=${SIDECAR_ADAPTER_EVERY:-1}    # every step: each is evaluated later
 export SIDECAR_FULL_EVERY=${SIDECAR_FULL_EVERY:-30}         # full actor+critic bundle every 10 epochs
 export SIDECAR_FINAL_STEP=${SIDECAR_FINAL_STEP:-90}
+export SIDECAR_ADAPTER_STEPS=${SIDECAR_ADAPTER_STEPS:-}     # comma list of steps whose adapters are kept (replaces EVERY); unset: as before
 
 "$PY" -u "$REPRO/deepcoder/sidecar.py" > "$OUT/sidecar.stdout" 2>&1 &
 SIDECAR=$!

@@ -192,7 +192,9 @@ def wait_for_training(expected: int) -> None:
     print(f"WARNING: only {trained}/{expected} steps trained within {TRAIN_DRAIN_TIMEOUT_S}s", flush=True)
 
 
-def one_rollout(client: ReefClient, model: str, problem: dict, position: int) -> dict:
+def one_rollout(client: ReefClient, model: str, problem: dict, position: int, report: bool = True) -> dict:
+    """Generate, grade, report and record one rollout. ``report=False`` (GRPO, math/sync_stream.py's group mode)
+    returns the graded record without reporting or writing it: the caller reports the group's advantages."""
     started = time.time()
     release = serving_release()
     response, receipt = client.inference_with_record(
@@ -208,7 +210,8 @@ def one_rollout(client: ReefClient, model: str, problem: dict, position: int) ->
     )
     completion = response["choices"][0]["message"]["content"]
     score, grading = grade(problem["problem_idx"], completion)
-    client.report(SCENARIO, {"score": score, "references": [receipt]}, recipe=RECIPE)
+    if report:
+        client.report(SCENARIO, {"score": score, "references": [receipt]}, recipe=RECIPE)
     record = {
         "position": position,
         "problem_idx": problem["problem_idx"],
@@ -222,6 +225,8 @@ def one_rollout(client: ReefClient, model: str, problem: dict, position: int) ->
         "seconds": round(time.time() - started, 1),
         "recorded_at": time.time(),
     }
+    if not report:
+        return record
     with records_lock:
         RECORDS_PATH.parent.mkdir(parents=True, exist_ok=True)
         with open(RECORDS_PATH, "a") as out:
